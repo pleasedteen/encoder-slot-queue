@@ -1,0 +1,71 @@
+import path from "node:path";
+import os from "node:os";
+
+function int(value: string | undefined, fallback: number, min: number, max: number): number {
+  if (value === undefined || value.trim() === "") return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n)) throw new Error(`expected a number, got ${JSON.stringify(value)}`);
+  return Math.min(max, Math.max(min, Math.trunc(n)));
+}
+
+export interface Config {
+  dataDir: string;
+  dbPath: string;
+  host: string;
+  port: number;
+  channels: number;
+  /**
+   * Channel accounting is enforced in a kernel-namespace-wide ledger keyed by this string.
+   * All queue services and workers sharing a scope share one hard cap.
+   */
+  channelScope: string;
+  leaseTtlMs: number;
+  heartbeatMs: number;
+  reclaimIntervalMs: number;
+  jobDir: string;
+  fixtureJournalPath: string;
+  fixtureKillGraceMs: number;
+  serviceUrl: string;
+  workerId: string;
+  pollMs: number;
+  logLevel: "debug" | "info" | "warn" | "error" | "silent";
+}
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  const dataDir = path.resolve(env.TQ_DATA_DIR ?? path.join(process.cwd(), ".data"));
+  const channels = int(env.TQ_CHANNELS, 2, 1, 64);
+  const leaseTtlMs = int(env.TQ_LEASE_TTL_MS, 1500, 100, 600_000);
+  // A worker must renew comfortably before expiry even on a loaded machine.
+  const heartbeatMs = int(env.TQ_HEARTBEAT_MS, Math.max(50, Math.floor(leaseTtlMs / 4)), 20, 60_000);
+  if (heartbeatMs * 2 > leaseTtlMs) {
+    throw new Error(
+      `TQ_HEARTBEAT_MS (${heartbeatMs}) must be at most half of TQ_LEASE_TTL_MS (${leaseTtlMs})`,
+    );
+  }
+  return {
+    dataDir,
+    dbPath: path.resolve(env.TQ_DB_PATH ?? path.join(dataDir, "queue.sqlite")),
+    host: env.TQ_HOST ?? "127.0.0.1",
+    port: int(env.TQ_PORT, 8787, 0, 65535),
+    channels,
+    channelScope: env.TQ_CHANNEL_SCOPE ?? `tq-${channels}`,
+    leaseTtlMs,
+    heartbeatMs,
+    reclaimIntervalMs: int(env.TQ_RECLAIM_INTERVAL_MS, 250, 20, 60_000),
+    jobDir: path.resolve(env.TQ_JOB_DIR ?? path.join(dataDir, "jobs")),
+    fixtureJournalPath: path.resolve(
+      env.TQ_FIXTURE_JOURNAL ?? path.join(dataDir, "fixture-journal.jsonl"),
+    ),
+    fixtureKillGraceMs: int(env.TQ_FIXTURE_KILL_GRACE_MS, 300, 10, 60_000),
+    serviceUrl: env.TQ_SERVICE_URL ?? `http://127.0.0.1:${int(env.TQ_PORT, 8787, 0, 65535)}`,
+    workerId: env.TQ_WORKER_ID ?? `worker-${process.pid}-${Math.random().toString(36).slice(2, 8)}`,
+    pollMs: int(env.TQ_POLL_MS, 80, 10, 60_000),
+    logLevel: (env.TQ_LOG_LEVEL as Config["logLevel"]) ?? "info",
+  };
+}
+
+export const FIXTURE_SRC = path.resolve(import.meta.dirname, "fixture", "transcode.ts");
+export const REPO_ROOT = path.resolve(import.meta.dirname, "..");
+export const TSX_BIN = path.join(REPO_ROOT, "node_modules", ".bin", "tsx");
+export const CHANNEL_GUARD_SRC = path.resolve(import.meta.dirname, "channel-guard.ts");
+export const hostname = os.hostname();

@@ -1,0 +1,22 @@
+{
+  "name": "transcode-queue",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Durable, lease-based transcode queue with a hard machine-wide channel cap",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "start": "tsx src/service.ts",
+    "worker": "tsx src/worker.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run typecheck && tsx test/integration.ts",
+    "test:integration": "tsx test/integration.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3"
+  }
+}
