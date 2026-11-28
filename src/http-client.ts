@@ -39,6 +39,11 @@ export interface SeatInfo {
   pidStart: string;
 }
 
+export interface FixtureInfo {
+  pid: number;
+  pidStart: string;
+}
+
 function parseError(status: number, text: string): ApiError {
   try {
     const body = JSON.parse(text) as { error?: { code?: string; message?: string } };
@@ -125,11 +130,13 @@ export class ApiClient {
     leaseToken: string,
     proc: ProcInfo,
     seat?: SeatInfo,
+    fixture?: FixtureInfo,
   ): Promise<{ ok: boolean }> {
     return this.request("POST", `/attempts/${encodeURIComponent(attemptId)}/started`, {
       leaseToken,
       proc,
       ...(seat ? { seat } : {}),
+      ...(fixture ? { fixture } : {}),
     });
   }
   heartbeat(attemptId: string, leaseToken: string): Promise<{ ok: boolean; leaseExpiresAt: number }> {

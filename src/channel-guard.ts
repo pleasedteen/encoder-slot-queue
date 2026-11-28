@@ -231,6 +231,53 @@ async function main(): Promise<void> {
   fixture.stderr?.on("data", capture);
   logTo(workDir, "fixture.spawned", { pid: fixture.pid, seat: seatNo });
 
+  // Durably register the fixture's own process identity. This is what lets the
+  // queue reclaim a hung transcode when THIS guard is killed alone: the guard's
+  // group leadership is gone, but the fixture's (pid, kernel start time) is in
+  // the database and can be verified and signalled directly. A service
+  // restart is transient; a definitive 404/409 means the lease is over and the
+  // task was taken back, so the fixture must not keep running.
+  const fixtureStat = fixture.pid ? readProcStat(fixture.pid) : null;
+  if (fixtureStat) {
+    let fixtureReg: "ok" | "lease_invalid" | "error" = "error";
+    const fixtureDeadline = Date.now() + 60_000;
+    for (;;) {
+      try {
+        await client.started(
+          env.attemptId,
+          env.leaseToken,
+          self,
+          undefined,
+          { pid: fixtureStat.pid, pidStart: fixtureStat.startTime },
+        );
+        fixtureReg = "ok";
+        break;
+      } catch (err) {
+        if (err instanceof ApiError && (err.status === 404 || err.status === 409)) {
+          fixtureReg = "lease_invalid";
+          break;
+        }
+        if (err instanceof NetworkError && Date.now() < fixtureDeadline) {
+          logTo(workDir, "guard.waiting_to_register_fixture", { error: err.message });
+          await new Promise((r) => setTimeout(r, 100));
+          continue;
+        }
+        logTo(workDir, "guard.fixture_registration_failed", { error: String(err) });
+        break;
+      }
+    }
+    if (fixtureReg === "lease_invalid") {
+      logTo(workDir, "guard.lease_invalid_after_spawn");
+      try {
+        process.kill(fixtureStat.pid, "SIGKILL");
+      } catch {
+        /* already gone */
+      }
+      writeAtomic(outcomePath, { status: "aborted", reason: "lease lost after fixture spawn" });
+      process.exit(3);
+    }
+  }
+
   let terminating = false;
   const stop = (signal: NodeJS.Signals) => {
     if (terminating) return;

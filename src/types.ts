@@ -72,6 +72,13 @@ export interface AttemptRecord {
   /** The actual transcode process that bound the channel slot. */
   seatPid: number | null;
   seatPidStart: string | null;
+  /** Fixture process spawned by the guard, durably registered so it can be reclaimed even if the guard dies alone. */
+  fixturePid: number | null;
+  fixturePidStart: string | null;
+  /** First time the reaper sent a kill signal during the reclaiming phase. */
+  reclaimKillAt: number | null;
+  /** Last reclaim-state transition time; drives the configured pre-kill grace across restarts. */
+  reclaimUpdatedAt: number | null;
   startedAt: number | null;
   endedAt: number | null;
   heartbeatAt: number | null;

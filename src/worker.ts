@@ -258,7 +258,15 @@ export function workerOptionsFromConfig(overrides: Partial<WorkerOptions> = {}):
   return {
     serviceUrl: config.serviceUrl,
     workerId: config.workerId,
-    concurrency: Math.max(1, config.channels),
+    // Defaults to one in-flight attempt per channel; tests may pin a worker to a
+    // single slot (TQ_WORKER_CONCURRENCY=1) for deterministic ownership.
+    concurrency: Math.max(
+      1,
+      Math.min(
+        Math.max(1, config.channels),
+        Number.parseInt(process.env.TQ_WORKER_CONCURRENCY ?? String(config.channels), 10) || config.channels,
+      ),
+    ),
     pollMs: config.pollMs,
     jobDir: config.jobDir,
     fixtureJournal: config.fixtureJournalPath,

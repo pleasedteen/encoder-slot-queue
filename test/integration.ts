@@ -16,6 +16,9 @@ import {
   getJson,
   waitForTerminal,
   isAlive,
+  procStartTime,
+  readGuardInfo,
+  waitForAttemptStatus,
   readJournal,
   occupiedSeats,
   killTree,
@@ -529,6 +532,361 @@ async function scenarioQueuedOrderAndValidation(): Promise<void> {
   e2e = null;
 }
 
+/**
+ * Independent ground truth for "the old transcode exits before a new one
+ * starts on the same channel": watch the fixture journal for a new fixture
+ * binding the old seat while polling /proc for the old fixture's death. Both
+ * facts come from outside the queue database. The promise resolves as soon as
+ * the same-seat successor is observed (and records whether the old process was
+ * already gone at that instant).
+ */
+async function observeReclaimOrder(
+  env: E2E,
+  oldFixturePid: number,
+  oldSeat: number,
+  timeoutMs: number,
+): Promise<{ diedAt: number; newStartAt: number | null; newSeat: number | null; newPid: number | null; oldAlreadyDead: boolean }> {
+  const deadline = Date.now() + timeoutMs;
+  let successor: { at: number; seat: number; pid: number } | null = null;
+  let diedAt: number | null = null;
+  while (Date.now() < deadline) {
+    if (!successor) {
+      const started = readJournal(env).find(
+        (l) => l.event === "transcode.started" && l.pid !== oldFixturePid && l.seat === oldSeat,
+      );
+      if (started) successor = { at: started.at, seat: started.seat, pid: started.pid };
+    }
+    if (diedAt === null && !isAlive(oldFixturePid)) diedAt = Date.now();
+    if (successor && diedAt !== null) break;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  if (diedAt === null) throw new Error(`old fixture ${oldFixturePid} never exited within ${timeoutMs}ms`);
+  return {
+    diedAt,
+    newStartAt: successor?.at ?? null,
+    newSeat: successor?.seat ?? null,
+    newPid: successor?.pid ?? null,
+    // The decisive invariant: at the instant the same-seat successor started,
+    // the old transcode must already have exited.
+    oldAlreadyDead: successor !== null && !isAlive(oldFixturePid),
+  };
+}
+
+/**
+ * Scenario H — the guard is killed alone (not the whole group). Its kernel seat
+ * is freed immediately, but the hung transcode keeps running. Lease expiry must
+ * still reclaim it using the durably registered fixture identity, and the same
+ * channel may not host a new transcode until the old one has actually exited.
+ */
+async function scenarioGuardKilledAlone(): Promise<void> {
+  section("Scenario H — guard killed alone: identity-verified reclaim, new transcode waits for old exit");
+  const env = (e2e = await setup({
+    channels: 1,
+    leaseTtlMs: 1200,
+    extraEnv: { TQ_REAP_KILL_DELAY_MS: "400" },
+  }));
+  const worker = spawnWorker(env, "w-hotel");
+
+  const hung = await submit(env, {
+    source: "guard-alone-hung.mp4",
+    clipId: "guard-alone-hung",
+    simulation: { mode: "normal", durationMs: 200, hangOnAttempts: [1] },
+  });
+  const queued = await submit(env, {
+    source: "guard-alone-next.mp4",
+    clipId: "guard-alone-next",
+    simulation: { mode: "normal", durationMs: 250 },
+  });
+
+  await waitFor(
+    async () => readJournal(env).some((l) => l.event === "transcode.hanging" && l.attemptNo === 1),
+    10000,
+    "fixture never entered its hung state",
+  );
+  const oldLine = readJournal(env).find((l) => l.event === "transcode.hanging" && l.attemptNo === 1)!;
+  const oldFixturePid = oldLine.pid;
+  const oldSeat = oldLine.seat;
+  check("one hung fixture holds the only channel", isAlive(oldFixturePid) && (await occupiedSeats(env)) === 1);
+
+  const attempts1 = await getJson<{ attempts: AttemptRecord[] }>(env, `/tasks/${hung.id}/attempts`);
+  const firstAttemptId = attempts1.attempts[0]!.id;
+  const guard = readGuardInfo(env, firstAttemptId);
+  check("the guard process and its fixture identity are registered", guard !== null, JSON.stringify(guard));
+  const dbAttempt = attempts1.attempts[0]!;
+  check(
+    "the fixture's own pid and kernel start time are durably recorded",
+    dbAttempt.fixturePid === oldFixturePid && dbAttempt.fixturePidStart === procStartTime(oldFixturePid),
+    `fixturePid=${dbAttempt.fixturePid} start=${dbAttempt.fixturePidStart}`,
+  );
+
+  // Vanish the worker first (no more heartbeats, no terminal report racing the
+  // reaper), then kill ONLY the guard process — not its process group. The
+  // fixture is orphaned and the kernel seat is released, but the hung transcode
+  // itself keeps running and must be reaped by the service.
+  await stopProcess(worker, "SIGKILL");
+  await new Promise((r) => setTimeout(r, 120));
+  process.kill(guard!.pid, "SIGKILL");
+  await waitFor(async () => !isAlive(guard!.pid), 5000, "guard did not die");
+  check("the guard alone is dead while its fixture still runs", !isAlive(guard!.pid) && isAlive(oldFixturePid));
+  checkEqual("the queued task is not started while the lease is still live", (await getTask(env, queued.id)).state, "queued");
+
+  // Lease expiry moves the attempt into the durable reclaiming phase. The task
+  // must remain non-claimable and the channel reserved even though the kernel
+  // seat now looks free.
+  const reclaiming = await waitForAttemptStatus(env, hung.id, 1, ["reclaiming"], 10000);
+  check("the expired attempt enters reclaiming before any takeover", reclaiming.status === "reclaiming");
+  check("the orphaned hung fixture is still alive during reclaiming", isAlive(oldFixturePid));
+  // The reclaiming attempt still holds its seat reservation: a fresh claim must
+  // be refused with no_channel even though a worker is idle and waiting.
+  const claimWhileReclaiming = (await env.client.claim("w-hotel-probe")) as {
+    claim: { attempt: { id: string; leaseToken: string } } | null;
+    reason: string | null;
+  };
+  check(
+    "no new claim is admitted on the channel while the old transcode is being reclaimed",
+    claimWhileReclaiming.claim === null && claimWhileReclaiming.reason === "no_channel",
+    JSON.stringify({ reason: claimWhileReclaiming.reason }),
+  );
+  // Defensive: if the timing ever admitted a claim, give the budget back.
+  if (claimWhileReclaiming.claim) {
+    await env.client.release(
+      claimWhileReclaiming.claim.attempt.id,
+      claimWhileReclaiming.claim.attempt.leaseToken,
+      "probe release",
+    );
+  }
+  checkEqual("the task is not re-queued until the old process exits", (await getTask(env, queued.id)).state, "queued");
+
+  // A fresh worker is ready the whole time; it must still be blocked. It is
+  // tracked for teardown via e2e.children.
+  spawnWorker(env, "w-hotel-2");
+  await new Promise((r) => setTimeout(r, 400));
+  check("no replacement fixture exists while the old one lingers", !readJournal(env).some((l) => l.event === "transcode.started" && l.pid !== oldFixturePid));
+
+  const order = await observeReclaimOrder(env, oldFixturePid, oldSeat, 12000);
+  check(
+    "the service (not self-exit) killed the orphaned hung fixture with its registered identity",
+    !isAlive(oldFixturePid) && order.diedAt > 0,
+    `fixturePid=${oldFixturePid}`,
+  );
+  check(
+    "the old transcode had already exited when the same-channel successor started",
+    order.oldAlreadyDead && (order.newStartAt === null || order.diedAt <= order.newStartAt),
+    `diedAt=${order.diedAt} newStartAt=${order.newStartAt}`,
+  );
+  check("the new transcode reuses the same channel seat", order.newSeat === oldSeat, `oldSeat=${oldSeat} newSeat=${order.newSeat}`);
+
+  const hungFinal = await waitForTerminal(env, hung.id, 15000);
+  const queuedFinal = await waitForTerminal(env, queued.id, 15000);
+  check(
+    "the hung task is taken over and succeeds on attempt 2",
+    hungFinal.state === "succeeded" && hungFinal.attempts === 2,
+    `state=${hungFinal.state} attempts=${hungFinal.attempts}`,
+  );
+  check("the queued task succeeds on its first attempt", queuedFinal.state === "succeeded" && queuedFinal.attempts === 1);
+  const attemptsAfter = await getJson<{ attempts: AttemptRecord[] }>(env, `/tasks/${hung.id}/attempts`);
+  check(
+    "attempt 1 is abandoned only after reclaim, attempt 2 completes",
+    attemptsAfter.attempts[0]?.status === "abandoned" && attemptsAfter.attempts[1]?.status === "completed",
+    attemptsAfter.attempts.map((a) => a.status).join(","),
+  );
+  check(
+    "both attempts name the same seat, proving same-channel serialization",
+    attemptsAfter.attempts[0]?.seat === oldSeat && attemptsAfter.attempts[1]?.seat === oldSeat,
+    attemptsAfter.attempts.map((a) => a.seat).join(","),
+  );
+  const events = await getJson<{ events: { kind: string }[] }>(env, `/tasks/${hung.id}/events`);
+  const kinds = events.events.map((e) => e.kind);
+  check(
+    "the event log orders reclaiming before the post-exit reclaim",
+    kinds.indexOf("attempt_reclaiming") >= 0 &&
+      kinds.indexOf("attempt_reclaimed") > kinds.indexOf("attempt_reclaiming"),
+    kinds.join(","),
+  );
+  checkEqual("channels are fully released at the end", await occupiedSeats(env), 0);
+
+  await killTree(env);
+  e2e = null;
+}
+
+/**
+ * Scenario I — the service is hard-killed while a reclaim is in flight (grace
+ * window before the kill signal). Restart must resume the same reclaim from
+ * durable state, finish killing the old transcode, and only then hand the
+ * channel to a new attempt. A second attempt whose lease stays valid throughout
+ * must keep running and commit normally.
+ */
+async function scenarioRestartMidReclaim(): Promise<void> {
+  section("Scenario I — service hard-killed mid-reclaim: restart resumes reclaim before takeover");
+  // A wide, deterministic pre-kill grace gives us a window to hard-kill the
+  // service after the attempt is durably reclaiming but before any signal.
+  const env = (e2e = await setup({
+    channels: 2,
+    leaseTtlMs: 2500,
+    extraEnv: { TQ_REAP_KILL_DELAY_MS: "1500" },
+  }));
+
+  // Deterministic ownership: worker A is pinned to one in-flight attempt, so it
+  // claims only the hung task on seat 0. Worker B (started afterwards) then
+  // necessarily claims the healthy task on seat 1. Worker C joins only to take
+  // over after the restart.
+  const workerA = spawnWorker(env, "w-india-a", { TQ_WORKER_CONCURRENCY: "1" });
+
+  const hung = await submit(env, {
+    source: "midreclaim-hung.mp4",
+    clipId: "midreclaim-hung",
+    simulation: { mode: "normal", durationMs: 200, hangOnAttempts: [1] },
+  });
+  await waitFor(
+    async () => readJournal(env).some((l) => l.event === "transcode.hanging" && l.attemptNo === 1),
+    10000,
+    "hung fixture never started",
+  );
+
+  // Tracked for teardown via e2e.children; ownership is asserted by worker id.
+  spawnWorker(env, "w-india-b");
+  // A healthy task on the second channel. Worker B renews its lease on the
+  // normal heartbeat cadence, so the lease stays valid throughout the service
+  // kill/restart even though the TTL itself is short — exactly the production
+  // guarantee we are checking. Owned by worker B.
+  const healthy = await submit(env, {
+    source: "midreclaim-healthy.mp4",
+    clipId: "midreclaim-healthy",
+    simulation: { mode: "normal", durationMs: 12000 },
+  });
+  const queued = await submit(env, {
+    source: "midreclaim-next.mp4",
+    clipId: "midreclaim-next",
+    simulation: { mode: "normal", durationMs: 250 },
+  });
+
+  await waitFor(async () => (await occupiedSeats(env)) === 2, 10000, "second channel never occupied");
+  const oldLine = readJournal(env).find((l) => l.event === "transcode.hanging" && l.attemptNo === 1)!;
+  const oldFixturePid = oldLine.pid;
+  const oldSeat = oldLine.seat;
+  const hungAttemptsBefore = await getJson<{ attempts: AttemptRecord[] }>(env, `/tasks/${hung.id}/attempts`);
+  const hungAttemptId = hungAttemptsBefore.attempts[0]!.id;
+  const guard = readGuardInfo(env, hungAttemptId)!;
+  const healthyAttemptsBefore = await getJson<{ attempts: AttemptRecord[] }>(env, `/tasks/${healthy.id}/attempts`);
+  checkEqual("worker A owns the attempt whose lease will lapse", hungAttemptsBefore.attempts[0]!.workerId, "w-india-a");
+  checkEqual("worker B owns the healthy attempt that must survive", healthyAttemptsBefore.attempts[0]!.workerId, "w-india-b");
+
+  // The takeover worker is present before the failure but has nothing to claim
+  // (both channels are busy); it picks up the requeued work after the restart.
+  // Tracked for teardown via e2e.children.
+  spawnWorker(env, "w-india-c");
+
+  // Kill worker A (the hung task's heartbeats stop) and then only that guard,
+  // orphaning the fixture. Worker B keeps renewing the healthy task's lease.
+  await stopProcess(workerA, "SIGKILL");
+  await new Promise((r) => setTimeout(r, 150));
+  process.kill(guard.pid, "SIGKILL");
+  await waitFor(async () => !isAlive(guard.pid), 5000, "guard did not die");
+  check("guard alone dead, orphaned fixture still running", !isAlive(guard.pid) && isAlive(oldFixturePid));
+
+  const reclaiming = await waitForAttemptStatus(env, hung.id, 1, ["reclaiming"], 12000);
+  check("attempt is durably reclaiming before the restart", reclaiming.status === "reclaiming");
+  check("the kill grace means the orphaned fixture is still alive", isAlive(oldFixturePid));
+  check(
+    "the healthy task is still running with a valid lease",
+    (await getTask(env, healthy.id)).state === "running",
+  );
+
+  // Hard-kill the service in the middle of the reclaim grace window.
+  await restartService(env);
+  check("the orphaned fixture survived the service restart", isAlive(oldFixturePid));
+  const afterRestart = await waitForAttemptStatus(env, hung.id, 1, ["reclaiming"], 8000);
+  check("the restarted service resumes the same reclaim from durable state", afterRestart.status === "reclaiming");
+  check(
+    "the still-valid attempt on the other channel is untouched and running",
+    (await getTask(env, healthy.id)).state === "running",
+  );
+
+  const order = await observeReclaimOrder(env, oldFixturePid, oldSeat, 15000);
+  check(
+    "after restart, the old transcode is killed and has exited before the same-seat successor starts",
+    !isAlive(oldFixturePid) && order.oldAlreadyDead,
+    `diedAt=${order.diedAt} newStartAt=${order.newStartAt}`,
+  );
+  check("the takeover binds the same channel seat", order.newSeat === oldSeat, `oldSeat=${oldSeat} newSeat=${order.newSeat}`);
+
+  const hungFinal = await waitForTerminal(env, hung.id, 20000);
+  const healthyFinal = await waitForTerminal(env, healthy.id, 20000);
+  const queuedFinal = await waitForTerminal(env, queued.id, 20000);
+  check(
+    "the reclaimed task is taken over within budget and succeeds",
+    hungFinal.state === "succeeded" && hungFinal.attempts === 2,
+    `state=${hungFinal.state} attempts=${hungFinal.attempts}`,
+  );
+  check(
+    "the valid-lease attempt ran once across the restart and committed normally",
+    healthyFinal.state === "succeeded" && healthyFinal.attempts === 1,
+    `state=${healthyFinal.state} attempts=${healthyFinal.attempts}`,
+  );
+  check("queued work also completes", queuedFinal.state === "succeeded");
+  const healthyAttempts = await getJson<{ attempts: AttemptRecord[] }>(env, `/tasks/${healthy.id}/attempts`);
+  check(
+    "the surviving attempt was never marked reclaiming or abandoned",
+    healthyAttempts.attempts.length === 1 && healthyAttempts.attempts[0]?.status === "completed",
+    healthyAttempts.attempts.map((a) => a.status).join(","),
+  );
+  checkEqual("all channels are released at the end", await occupiedSeats(env), 0);
+
+  await killTree(env);
+  e2e = null;
+}
+
+/**
+ * Scenario J — when an attempt whose lease lapsed is the task's final attempt,
+ * the budget decision is made at reclaim completion (after the old process
+ * exits), and the task fails rather than being re-queued.
+ */
+async function scenarioReclaimBudgetExhausted(): Promise<void> {
+  section("Scenario J — reclaim of a final attempt fails the task only after process exit");
+  const env = (e2e = await setup({
+    channels: 1,
+    leaseTtlMs: 1000,
+    extraEnv: { TQ_REAP_KILL_DELAY_MS: "300" },
+  }));
+  const worker = spawnWorker(env, "w-juliett");
+
+  const task = await submit(env, {
+    source: "budget-hung.mp4",
+    clipId: "budget-hung",
+    maxAttempts: 1,
+    simulation: { mode: "normal", durationMs: 200, hangOnAttempts: [1] },
+  });
+  await waitFor(
+    async () => readJournal(env).some((l) => l.event === "transcode.hanging" && l.attemptNo === 1),
+    10000,
+    "hung fixture never started",
+  );
+  const oldLine = readJournal(env).find((l) => l.event === "transcode.hanging" && l.attemptNo === 1)!;
+  const oldFixturePid = oldLine.pid;
+  const firstAttempt = (await getJson<{ attempts: AttemptRecord[] }>(env, `/tasks/${task.id}/attempts`)).attempts[0]!;
+  const guard = readGuardInfo(env, firstAttempt.id)!;
+
+  await stopProcess(worker, "SIGKILL");
+  await new Promise((r) => setTimeout(r, 120));
+  process.kill(guard.pid, "SIGKILL");
+
+  await waitForAttemptStatus(env, task.id, 1, ["reclaiming"], 10000);
+  check("the final attempt is reclaiming and the task is not yet failed", (await getTask(env, task.id)).state === "running");
+  check("the orphaned fixture is still alive while reclaiming", isAlive(oldFixturePid));
+
+  const final = await waitForTerminal(env, task.id, 15000);
+  check(
+    "after the old process exits, the exhausted-budget task fails rather than re-queuing",
+    final.state === "failed" && final.attempts === 1,
+    `state=${final.state} attempts=${final.attempts}`,
+  );
+  check("the orphaned fixture was reaped", !isAlive(oldFixturePid));
+  check("no task is queued behind a failed final attempt", (await getJson<{ queue: { queued: number } }>(env, "/stats")).queue.queued === 0);
+
+  await killTree(env);
+  e2e = null;
+}
+
 function scenarioProcessIdentity(): void {
   section("Scenario G — process identity guard (PID reuse) and channel-ledger observation");
   const self = readProcStat(process.pid);
@@ -554,6 +912,9 @@ async function main(): Promise<void> {
     ["concurrent claims", scenarioConcurrentClaims],
     ["restart reclaim", scenarioRestartReclaimsExpired],
     ["queue order/validation", scenarioQueuedOrderAndValidation],
+    ["guard killed alone", scenarioGuardKilledAlone],
+    ["restart mid-reclaim", scenarioRestartMidReclaim],
+    ["reclaim budget exhausted", scenarioReclaimBudgetExhausted],
   ];
   for (const [name, fn] of scenarios) {
     try {

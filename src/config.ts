@@ -22,6 +22,13 @@ export interface Config {
   leaseTtlMs: number;
   heartbeatMs: number;
   reclaimIntervalMs: number;
+  /**
+   * Grace between an attempt entering the durable reclaiming state and the first
+   * kill signal. Persisted reclaim timestamps make this survive a restart.
+   * Defaults to zero; tests widen it to deterministically exercise mid-reclaim
+   * restart recovery.
+   */
+  reclaimKillDelayMs: number;
   jobDir: string;
   fixtureJournalPath: string;
   fixtureKillGraceMs: number;
@@ -52,6 +59,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     leaseTtlMs,
     heartbeatMs,
     reclaimIntervalMs: int(env.TQ_RECLAIM_INTERVAL_MS, 250, 20, 60_000),
+    reclaimKillDelayMs: int(env.TQ_REAP_KILL_DELAY_MS, 0, 0, 60_000),
     jobDir: path.resolve(env.TQ_JOB_DIR ?? path.join(dataDir, "jobs")),
     fixtureJournalPath: path.resolve(
       env.TQ_FIXTURE_JOURNAL ?? path.join(dataDir, "fixture-journal.jsonl"),

@@ -14,7 +14,7 @@ import type {
   AttemptStats,
 } from "./types.js";
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 const TASK_STATES: TaskState[] = ["queued", "running", "succeeded", "failed", "cancelled"];
 const ATTEMPT_STATUSES: AttemptStatus[] = [
@@ -106,6 +106,10 @@ interface AttemptRow {
   pidStart: string | null;
   seatPid: number | null;
   seatPidStart: string | null;
+  fixturePid: number | null;
+  fixturePidStart: string | null;
+  reclaimKillAt: number | null;
+  reclaimUpdatedAt: number | null;
   startedAt: number | null;
   endedAt: number | null;
   heartbeatAt: number | null;
@@ -125,8 +129,11 @@ const ATTEMPT_COLUMNS = `
   id, task_id AS taskId, attempt_no AS attemptNo, worker_id AS workerId,
   lease_expires_at AS leaseExpiresAt, status, seat, seat_scope AS seatScope,
   pid, pgid, pid_start AS pidStart, seat_pid AS seatPid,
-  seat_pid_start AS seatPidStart, started_at AS startedAt, ended_at AS endedAt,
-  heartbeat_at AS heartbeatAt, result, error, created_at AS createdAt`;
+  seat_pid_start AS seatPidStart, fixture_pid AS fixturePid,
+  fixture_pid_start AS fixturePidStart, reclaim_kill_at AS reclaimKillAt,
+  reclaim_updated_at AS reclaimUpdatedAt, started_at AS startedAt,
+  ended_at AS endedAt, heartbeat_at AS heartbeatAt, result, error,
+  created_at AS createdAt`;
 
 function toTaskRecord(row: TaskRow): TaskRecord {
   return {
@@ -165,6 +172,10 @@ function toAttemptRecord(row: AttemptRow): AttemptRecord {
     pidStart: row.pidStart,
     seatPid: row.seatPid,
     seatPidStart: row.seatPidStart,
+    fixturePid: row.fixturePid,
+    fixturePidStart: row.fixturePidStart,
+    reclaimKillAt: row.reclaimKillAt,
+    reclaimUpdatedAt: row.reclaimUpdatedAt,
     startedAt: row.startedAt,
     endedAt: row.endedAt,
     heartbeatAt: row.heartbeatAt,
@@ -174,12 +185,19 @@ function toAttemptRecord(row: AttemptRow): AttemptRecord {
   };
 }
 
-export interface ReapedAttempt {
+export interface ReclaimTarget {
   attemptId: string;
   taskId: string;
   attemptNo: number;
+  workerId: string;
+  seat: number | null;
   pgid: number | null;
+  pid: number | null;
   pidStart: string | null;
+  fixturePid: number | null;
+  fixturePidStart: string | null;
+  reclaimKillAt: number | null;
+  reclaimUpdatedAt: number | null;
   taskRequeued: boolean;
   taskFailed: boolean;
 }
@@ -236,6 +254,33 @@ export class Store {
         `);
         this.db.exec("PRAGMA user_version = 2");
       });
+      if (SCHEMA_VERSION < 3) return;
+    }
+
+    if (version === 1 || version === 2) {
+      // v3 adds the two-phase reclaim bookkeeping: the durable identity of the
+      // fixture process (so a guard killed alone can still be reaped) and the
+      // reclaim-phase timestamps that make the grace window survive restarts.
+      const cols = (this.db.prepare("PRAGMA table_info(attempts)").all() as unknown as {
+        name: string;
+      }[]).map((c) => c.name);
+      this.tx(() => {
+        if (!cols.includes("fixture_pid")) {
+          this.db.exec("ALTER TABLE attempts ADD COLUMN fixture_pid INTEGER");
+        }
+        if (!cols.includes("fixture_pid_start")) {
+          this.db.exec("ALTER TABLE attempts ADD COLUMN fixture_pid_start TEXT");
+        }
+        if (!cols.includes("reclaim_kill_at")) {
+          this.db.exec("ALTER TABLE attempts ADD COLUMN reclaim_kill_at INTEGER");
+        }
+        if (!cols.includes("reclaim_updated_at")) {
+          this.db.exec("ALTER TABLE attempts ADD COLUMN reclaim_updated_at INTEGER");
+        }
+        this.db.exec("PRAGMA user_version = 3");
+      });
+      // An older database has its tables already; the fresh CREATE TABLE below
+      // is only for version 0.
       return;
     }
 
@@ -277,6 +322,10 @@ export class Store {
         pid_start TEXT,
         seat_pid INTEGER,
         seat_pid_start TEXT,
+        fixture_pid INTEGER,
+        fixture_pid_start TEXT,
+        reclaim_kill_at INTEGER,
+        reclaim_updated_at INTEGER,
         started_at INTEGER,
         ended_at INTEGER,
         heartbeat_at INTEGER,
@@ -576,6 +625,28 @@ export class Store {
     });
   }
 
+  /**
+   * Durably record the fixture process spawned by the guard. This survives a
+   * guard-only SIGKILL (the guard cannot deregister anything): the reaper can
+   * then verify and kill the orphaned fixture by its own kernel start time.
+   */
+  registerFixture(
+    attemptId: string,
+    leaseToken: string,
+    info: { pid: number; pidStart: string },
+    now = Date.now(),
+  ): void {
+    this.tx(() => {
+      const row = this.validateLease(attemptId, leaseToken, now);
+      this.db
+        .prepare(`UPDATE attempts SET fixture_pid = ?, fixture_pid_start = ? WHERE id = ?`)
+        .run(info.pid, info.pidStart, attemptId);
+      this.event("fixture_registered", row.taskId, attemptId, row.workerId, {
+        fixturePid: info.pid,
+      }, now);
+    });
+  }
+
   /** Finalize an attempt: only a live lease on the current attempt of a running task may win. */
   complete(
     attemptId: string,
@@ -716,91 +787,194 @@ export class Store {
   }
 
   /**
-   * Reap every attempt whose lease lapsed. Kills are executed after the state
-   * transition commits; the killer is supplied by the caller so process control
-   * stays out of the persistence layer.
+   * Phase 1 of reclaim. Every attempt whose lease has lapsed is moved from
+   * `running` to the durable `reclaiming` state. From that instant the old
+   * attempt can no longer heartbeat or complete (its lease is over), but the
+   * task is NOT re-queued yet: its channel stays accounted as busy until every
+   * process of the old attempt has been verified dead (see
+   * finalizeReclaimed). A service crash at any point resumes here on restart
+   * because the transition is committed before any signal is sent.
    */
-  reapExpired(now: number, kill: (pgid: number, pidStart: string | null) => void): ReapedAttempt[] {
+  markReclaiming(now: number): ReclaimTarget[] {
     const expired = this.db
       .prepare(
-        `SELECT id, task_id AS taskId, attempt_no AS attemptNo, pgid, pid_start AS pidStart,
-                worker_id AS workerId
-         FROM attempts WHERE status = 'running' AND lease_expires_at <= ?`,
+        `SELECT id FROM attempts WHERE status = 'running' AND lease_expires_at <= ?`,
       )
-      .all(now) as unknown as {
-      id: string;
-      taskId: string;
-      attemptNo: number;
-      pgid: number | null;
-      pidStart: string | null;
-      workerId: string;
-    }[];
-    const reaped: ReapedAttempt[] = [];
+      .all(now) as unknown as { id: string }[];
+    const targets: ReclaimTarget[] = [];
     for (const row of expired) {
-      const outcome = this.tx(() => {
+      const moved = this.tx(() => {
         const fresh = this.db
           .prepare(
             `SELECT status, lease_expires_at AS exp FROM attempts WHERE id = ?`,
           )
           .get(row.id) as unknown as { status: AttemptStatus; exp: number } | undefined;
-        if (!fresh || fresh.status !== "running" || fresh.exp > now) return null;
+        if (!fresh || fresh.status !== "running" || fresh.exp > now) return false;
         this.db
           .prepare(
-            `UPDATE attempts SET status = 'abandoned', ended_at = ?, lease_expires_at = ?, error = ?
-             WHERE id = ?`,
+            `UPDATE attempts SET status = 'reclaiming', reclaim_updated_at = ?,
+               reclaim_kill_at = NULL WHERE id = ?`,
           )
-          .run(now, now, "lease expired; reclaimed by queue", row.id);
-        const task = this.db
+          .run(now, row.id);
+        const a = this.db
           .prepare(
-            `SELECT state, attempts, max_attempts AS maxAttempts,
-                    current_attempt_id AS currentAttemptId FROM tasks WHERE id = ?`,
+            `SELECT task_id AS taskId, attempt_no AS attemptNo, worker_id AS workerId
+             FROM attempts WHERE id = ?`,
           )
-          .get(row.taskId) as unknown as {
-          state: TaskState;
-          attempts: number;
-          maxAttempts: number;
-          currentAttemptId: string | null;
-        };
-        let taskRequeued = false;
-        let taskFailed = false;
-        if (task.state === "running" && task.currentAttemptId === row.id) {
-          if (task.attempts >= task.maxAttempts) {
-            this.db
-              .prepare(
-                `UPDATE tasks SET state = 'failed', error = ?, current_attempt_id = NULL,
-                   finished_at = ?, updated_at = ? WHERE id = ?`,
-              )
-              .run("lease expired on final attempt", now, now, row.taskId);
-            taskFailed = true;
-          } else {
-            this.db
-              .prepare(
-                `UPDATE tasks SET state = 'queued', current_attempt_id = NULL,
-                   updated_at = ? WHERE id = ?`,
-              )
-              .run(now, row.taskId);
-            taskRequeued = true;
-          }
-        }
-        this.event("attempt_lease_expired", row.taskId, row.id, row.workerId, {
-          attemptNo: row.attemptNo,
-          taskRequeued,
-          taskFailed,
+          .get(row.id) as unknown as { taskId: string; attemptNo: number; workerId: string };
+        this.event("attempt_reclaiming", a.taskId, row.id, a.workerId, {
+          attemptNo: a.attemptNo,
         }, now);
-        return { taskRequeued, taskFailed };
+        return true;
       });
-      if (!outcome) continue;
-      if (row.pgid) kill(row.pgid, row.pidStart);
-      reaped.push({
-        attemptId: row.id,
+      if (moved) {
+        const target = this.getReclaimTarget(row.id);
+        if (target) targets.push(target);
+      }
+    }
+    return targets;
+  }
+
+  /** All attempts still being reaped, including those found after a restart. */
+  listReclaiming(): ReclaimTarget[] {
+    const rows = this.db
+      .prepare(`SELECT id FROM attempts WHERE status = 'reclaiming'`)
+      .all() as unknown as { id: string }[];
+    const targets: ReclaimTarget[] = [];
+    for (const row of rows) {
+      const target = this.getReclaimTarget(row.id);
+      if (target) targets.push(target);
+    }
+    return targets;
+  }
+
+  getReclaimTarget(attemptId: string): ReclaimTarget | null {
+    const row = this.db
+      .prepare(
+        `SELECT ${ATTEMPT_COLUMNS} FROM attempts WHERE id = ? AND status = 'reclaiming'`,
+      )
+      .get(attemptId) as unknown as AttemptRow | undefined;
+    if (!row) return null;
+    return {
+      attemptId: row.id,
+      taskId: row.taskId,
+      attemptNo: row.attemptNo,
+      workerId: row.workerId,
+      seat: row.seat,
+      pgid: row.pgid,
+      pid: row.pid,
+      pidStart: row.pidStart,
+      fixturePid: row.fixturePid,
+      fixturePidStart: row.fixturePidStart,
+      reclaimKillAt: row.reclaimKillAt,
+      reclaimUpdatedAt: row.reclaimUpdatedAt,
+      // Only the attempt that still owns the task can requeue/fail it; the
+      // decision itself is made atomically in finalizeReclaimed.
+      taskRequeued: false,
+      taskFailed: false,
+    };
+  }
+
+  /** Persist that a kill signal has been sent (once per reclaim grace window). */
+  markReclaimKill(attemptId: string, now: number): void {
+    this.tx(() => {
+      this.db
+        .prepare(
+          `UPDATE attempts SET reclaim_kill_at = COALESCE(reclaim_kill_at, ?),
+             reclaim_updated_at = ? WHERE id = ? AND status = 'reclaiming'`,
+        )
+        .run(now, now, attemptId);
+    });
+  }
+
+  /**
+   * Phase 2 of reclaim. Called only after the caller has verified that the
+   * attempt's process group and fixture process are both gone. The attempt is
+   * closed as abandoned and, if it still owns the task, the task is requeued
+   * (budget permitting) or failed — which is the first moment a new attempt for
+   * the same channel may start.
+   */
+  finalizeReclaimed(attemptId: string, now: number): ReclaimTarget | null {
+    return this.tx(() => {
+      const row = this.db
+        .prepare(`SELECT ${ATTEMPT_COLUMNS} FROM attempts WHERE id = ?`)
+        .get(attemptId) as unknown as AttemptRow | undefined;
+      if (!row || row.status !== "reclaiming") return null;
+      this.db
+        .prepare(
+          `UPDATE attempts SET status = 'abandoned', ended_at = ?, lease_expires_at = ?,
+             reclaim_updated_at = ?, error = ? WHERE id = ?`,
+        )
+        .run(now, now, now, "lease expired; reclaimed by queue after process exit", attemptId);
+      const task = this.db
+        .prepare(
+          `SELECT state, attempts, max_attempts AS maxAttempts,
+                  current_attempt_id AS currentAttemptId FROM tasks WHERE id = ?`,
+        )
+        .get(row.taskId) as unknown as {
+        state: TaskState;
+        attempts: number;
+        maxAttempts: number;
+        currentAttemptId: string | null;
+      };
+      let taskRequeued = false;
+      let taskFailed = false;
+      if (task.state === "running" && task.currentAttemptId === attemptId) {
+        if (task.attempts >= task.maxAttempts) {
+          this.db
+            .prepare(
+              `UPDATE tasks SET state = 'failed', error = ?, current_attempt_id = NULL,
+                 finished_at = ?, updated_at = ? WHERE id = ?`,
+            )
+            .run("lease expired on final attempt", now, now, row.taskId);
+          taskFailed = true;
+        } else {
+          this.db
+            .prepare(
+              `UPDATE tasks SET state = 'queued', current_attempt_id = NULL,
+                 updated_at = ? WHERE id = ?`,
+            )
+            .run(now, row.taskId);
+          taskRequeued = true;
+        }
+      }
+      this.event("attempt_reclaimed", row.taskId, attemptId, row.workerId, {
+        attemptNo: row.attemptNo,
+        taskRequeued,
+        taskFailed,
+      }, now);
+      return {
+        attemptId,
         taskId: row.taskId,
         attemptNo: row.attemptNo,
+        workerId: row.workerId,
+        seat: row.seat,
         pgid: row.pgid,
+        pid: row.pid,
         pidStart: row.pidStart,
-        ...outcome,
-      });
-    }
-    return reaped;
+        fixturePid: row.fixturePid,
+        fixturePidStart: row.fixturePidStart,
+        reclaimKillAt: row.reclaimKillAt,
+        reclaimUpdatedAt: now,
+        taskRequeued,
+        taskFailed,
+      } satisfies ReclaimTarget;
+    });
+  }
+
+  /**
+   * Reclaiming attempts that actually held a seat: their channel must stay
+   * reserved until finalize, even though the kernel seat may already have been
+   * released (e.g. the guard was killed alone while its fixture lingered).
+   */
+  reclaimingSeatedCount(): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM attempts
+         WHERE status = 'reclaiming' AND seat IS NOT NULL`,
+      )
+      .get() as unknown as { n: number };
+    return Number(row.n);
   }
 
   queueStats(): QueueStats {

@@ -5,7 +5,8 @@ import { URL } from "node:url";
 import { loadConfig, type Config } from "./config.js";
 import { Store, StoreError } from "./db.js";
 import { readOccupiedSeats } from "./seats.js";
-import { signalGroupIfMatches, sleep } from "./process.js";
+import { isReclaimTargetDead, killReclaimTarget, sleep } from "./process.js";
+import type { ReclaimTarget } from "./db.js";
 import type {
   ApiErrorBody,
   ClaimedTask,
@@ -175,33 +176,70 @@ export async function startService(
   let reclaimed = Number(store.metaGet("reclaimed_total") ?? "0");
   let stopping = false;
 
-  const killAttemptProcess = (pgid: number | null, pidStart: string | null): void => {
-    if (!pgid) return;
-    // A kill failure must never abort the reap transaction that precedes it, or
-    // one unkillable process would wedge the whole queue. The channel slot is
-    // released by the kernel when the process eventually dies; the attempt is
-    // already marked abandoned, so the task can still move on.
-    try {
-      const killed = signalGroupIfMatches(pgid, pidStart, "SIGKILL");
-      log("reaper.kill", { pgid, pidStart, killed });
-    } catch (err) {
-      log("reaper.kill_error", { pgid, pidStart, error: (err as Error).message });
-    }
-  };
-
+  /**
+   * Two-phase reclaim.
+   *
+   * Phase 1 (markReclaiming) commits the loss of the lease first: the expired
+   * attempt instantly loses the ability to heartbeat or complete. Its task is
+   * not re-queued yet, and — when the attempt held a seat — its channel stays
+   * reserved by admission control.
+   *
+   * Between phases the reaper verifies identity and kills the old process tree.
+   * Phase 2 (finalizeReclaimed) runs only once every process of the attempt is
+   * observed dead; only then does the task return to the queue, which is the
+   * first moment a new transcode may start on that channel. All phase state is
+   * durable, so a hard kill of this service simply resumes the same loop.
+   */
   const reapOnce = (): void => {
     const now = Date.now();
-    const reaped = store.reapExpired(now, killAttemptProcess);
-    if (reaped.length > 0) {
-      reclaimed += reaped.filter((r) => r.taskRequeued).length;
-      store.metaSet("reclaimed_total", String(reclaimed));
-      log("reaper.reclaimed", reaped);
+
+    // Phase 1: newly expired attempts become reclaiming in one transaction each.
+    const marked = store.markReclaiming(now);
+    if (marked.length > 0) log("reaper.reclaiming", marked.map((t) => t.attemptId));
+
+    // Drive every in-progress reclaim: kill after the configured grace, then
+    // finalize only once the process tree has actually exited.
+    for (const target of store.listReclaiming()) {
+      reapTarget(target, now);
     }
+
     // Keep the reported concurrency watermark honest across restarts.
     const inFlight = store.attemptStats().inFlight;
     if (inFlight > peakInFlight) {
       peakInFlight = inFlight;
       store.metaSet("peak_in_flight", String(peakInFlight));
+    }
+  };
+
+  const reapTarget = (target: ReclaimTarget, now: number): void => {
+    // Phase 2a: wait for real process exit before allowing any takeover. If
+    // anything is still alive, signal it (respecting the post-reclaim grace) and
+    // leave the attempt in reclaiming for the next reaper tick.
+    if (!isReclaimTargetDead(target)) {
+      const since = target.reclaimUpdatedAt ?? now;
+      const alreadySignaled = target.reclaimKillAt !== null;
+      if (!alreadySignaled && now - since >= config.reclaimKillDelayMs) {
+        try {
+          const result = killReclaimTarget(target);
+          store.markReclaimKill(target.attemptId, now);
+          log("reaper.kill", { attemptId: target.attemptId, ...result });
+        } catch (err) {
+          log("reaper.kill_error", { attemptId: target.attemptId, error: (err as Error).message });
+        }
+      }
+      return;
+    }
+
+    // Phase 2b: every old process is gone. Close the attempt and return the
+    // task to the queue (or fail it when the budget is exhausted). This is the
+    // commit that permits a new attempt to start on the same channel.
+    const finalized = store.finalizeReclaimed(target.attemptId, now);
+    if (finalized) {
+      if (finalized.taskRequeued) {
+        reclaimed += 1;
+        store.metaSet("reclaimed_total", String(reclaimed));
+      }
+      log("reaper.reclaimed", finalized);
     }
   };
 
@@ -316,10 +354,15 @@ export async function startService(
             // (bound abstract sockets), so it is authoritative even across a
             // service restart. `waiting` counts attempts already committed to a
             // worker but not yet holding a slot; subtracting it keeps us from
-            // promising the same free slot to two claims.
+            // promising the same free slot to two claims. `reclaiming` reserves
+            // seats whose old process tree has lost its lease but has not been
+            // observed dead yet: the kernel may already show the slot free
+            // (e.g. a guard killed alone while its fixture lingers), yet the
+            // channel may not be re-handed out until the old transcode exits.
             const occupied = readOccupiedSeats(config.channelScope, config.channels).length;
             const waiting = store.attemptsWaitingForSeat();
-            const available = config.channels - occupied - waiting;
+            const reclaiming = store.reclaimingSeatedCount();
+            const available = config.channels - occupied - waiting - reclaiming;
             if (available <= 0) {
               json(res, 200, { claim: null, reason: "no_channel" });
               return;
@@ -362,6 +405,15 @@ export async function startService(
               const pgid = num(info.pgid, "proc.pgid", { min: 1 })!;
               const pidStart = str(info.pidStart, "proc.pidStart", { max: 64 })!;
               store.registerProc(attemptId, leaseToken, { pid, pgid, pidStart });
+              const fixture = body.fixture as Record<string, unknown> | undefined;
+              if (fixture) {
+                const fixturePid = num(fixture.pid, "fixture.pid", { min: 1 })!;
+                const fixturePidStart = str(fixture.pidStart, "fixture.pidStart", { max: 64 })!;
+                store.registerFixture(attemptId, leaseToken, {
+                  pid: fixturePid,
+                  pidStart: fixturePidStart,
+                });
+              }
               const seatInfo = body.seat as Record<string, unknown> | undefined;
               if (seatInfo) {
                 const seat = num(seatInfo.seat, "seat.seat", { min: 0, max: 63 })!;

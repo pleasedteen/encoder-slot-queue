@@ -28,7 +28,7 @@ export function makeTempDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "tq-e2e-"));
 }
 
-export function baseEnv(dir: string, port: number, channels: number, scope: string, leaseTtlMs: number): NodeJS.ProcessEnv {
+export function baseEnv(dir: string, port: number, channels: number, scope: string, leaseTtlMs: number, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   return {
     ...process.env,
     TQ_DATA_DIR: dir,
@@ -40,6 +40,7 @@ export function baseEnv(dir: string, port: number, channels: number, scope: stri
     TQ_RECLAIM_INTERVAL_MS: "50",
     TQ_POLL_MS: "40",
     TQ_LOG_LEVEL: "silent",
+    ...extra,
   };
 }
 
@@ -47,13 +48,14 @@ export async function setup(options: {
   channels?: number;
   leaseTtlMs?: number;
   port?: number;
+  extraEnv?: NodeJS.ProcessEnv;
 } = {}): Promise<E2E> {
   const dir = makeTempDir();
   const port = options.port ?? 20000 + Math.floor(Math.random() * 20000);
   const channels = options.channels ?? 2;
   const leaseTtlMs = options.leaseTtlMs ?? 1200;
   const scope = `tqe2e-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
-  const env = baseEnv(dir, port, channels, scope, leaseTtlMs);
+  const env = baseEnv(dir, port, channels, scope, leaseTtlMs, options.extraEnv);
   const e2e: E2E = {
     dir,
     port,
@@ -167,6 +169,60 @@ export function isAlive(pid: number): boolean {
   } catch {
     return false;
   }
+}
+
+/** Read a process's kernel start time (field 22 of /proc/<pid>/stat). */
+export function procStartTime(pid: number): string | null {
+  try {
+    const raw = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    const rest = raw.slice(raw.lastIndexOf(")") + 2).trim().split(/\s+/);
+    return rest[19] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Locate the detached channel-guard process for an attempt via the durable
+ * guard.json the guard writes before touching any channel.
+ */
+export function readGuardInfo(e2e: E2E, attemptId: string): { pid: number; pgid: number; pidStart: string; attemptId: string; attemptNo: number } | null {
+  try {
+    return JSON.parse(
+      fs.readFileSync(path.join(e2e.jobDir, attemptId, "guard.json"), "utf8"),
+    ) as { pid: number; pgid: number; pidStart: string; attemptId: string; attemptNo: number };
+  } catch {
+    return null;
+  }
+}
+
+/** Wait until an attempt row reaches one of the given statuses. */
+export async function waitForAttemptStatus(
+  e2e: E2E,
+  taskId: string,
+  attemptNo: number,
+  statuses: string[],
+  timeoutMs: number,
+): Promise<AttemptRecordLike> {
+  return waitFor(
+    async () => {
+      const body = await getJson<{ attempts: AttemptRecordLike[] }>(e2e, `/tasks/${taskId}/attempts`);
+      const found = body.attempts.find((a) => a.attemptNo === attemptNo);
+      return found && statuses.includes(found.status) ? found : false;
+    },
+    timeoutMs,
+    `attempt ${attemptNo} of ${taskId} never reached ${statuses.join("/")}`,
+  );
+}
+
+interface AttemptRecordLike {
+  id: string;
+  attemptNo: number;
+  status: string;
+  seat: number | null;
+  pgid: number | null;
+  pid: number | null;
+  fixturePid: number | null;
 }
 
 export function readJournal(e2e: E2E): { at: number; event: string; attemptId: string; attemptNo: number; pid: number; pgid: number; seat: number; mode: string }[] {

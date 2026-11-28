@@ -80,13 +80,14 @@ journalWrite("transcode.started");
 
 // Safety net: if the guard dies without taking us down (e.g. it is SIGKILLed
 // alone rather than as a group), a normal transcode must not linger as an
-// orphan. A hanging transcode keeps its channel, which is exactly the failure
-// mode the queue's lease reaper is built to clean up.
+// orphan. A hanging transcode deliberately stays alive and keeps its channel:
+// that is the "guard killed alone" failure mode the queue reaper must reclaim
+// with its own identity-verified signals, rather than relying on self-exit.
 const guardPid = process.ppid;
 setInterval(() => {
   if (process.ppid !== guardPid) {
     journalWrite("transcode.orphaned");
-    process.exit(1);
+    if (mode !== "hang") process.exit(1);
   }
 }, 500).unref();
 
