@@ -28,6 +28,10 @@ export interface Config {
   serviceUrl: string;
   workerId: string;
   pollMs: number;
+  /** Delay between attempts to deliver a terminal report while the service is unreachable. */
+  reportRetryMs: number;
+  /** Test hook: hard-kill the service immediately after a completion transaction commits. */
+  crashAfterComplete: boolean;
   logLevel: "debug" | "info" | "warn" | "error" | "silent";
 }
 
@@ -60,6 +64,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     serviceUrl: env.TQ_SERVICE_URL ?? `http://127.0.0.1:${int(env.TQ_PORT, 8787, 0, 65535)}`,
     workerId: env.TQ_WORKER_ID ?? `worker-${process.pid}-${Math.random().toString(36).slice(2, 8)}`,
     pollMs: int(env.TQ_POLL_MS, 80, 10, 60_000),
+    reportRetryMs: int(env.TQ_REPORT_RETRY_MS, 200, 25, 60_000),
+    crashAfterComplete: env.TQ_CRASH_AFTER_COMPLETE === "1",
     logLevel: (env.TQ_LOG_LEVEL as Config["logLevel"]) ?? "info",
   };
 }

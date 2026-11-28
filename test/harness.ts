@@ -47,13 +47,14 @@ export async function setup(options: {
   channels?: number;
   leaseTtlMs?: number;
   port?: number;
+  extraEnv?: NodeJS.ProcessEnv;
 } = {}): Promise<E2E> {
   const dir = makeTempDir();
   const port = options.port ?? 20000 + Math.floor(Math.random() * 20000);
   const channels = options.channels ?? 2;
   const leaseTtlMs = options.leaseTtlMs ?? 1200;
   const scope = `tqe2e-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
-  const env = baseEnv(dir, port, channels, scope, leaseTtlMs);
+  const env = { ...baseEnv(dir, port, channels, scope, leaseTtlMs), ...(options.extraEnv ?? {}) };
   const e2e: E2E = {
     dir,
     port,
@@ -87,15 +88,17 @@ export async function startServiceProcess(e2e: E2E): Promise<ChildProcess> {
   return child;
 }
 
-export function spawnWorker(e2e: E2E, workerId: string, extraEnv: NodeJS.ProcessEnv = {}): ChildProcess {
+export function spawnWorker(e2e: E2E, workerId: string, extraEnv: NodeJS.ProcessEnv = {}, logFile?: string): ChildProcess {
+  const out = logFile ? fs.openSync(logFile, "a") : "ignore";
   const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", "--import", "tsx", path.join(REPO_ROOT, "src", "worker.ts")], {
     env: {
       ...e2e.env,
       TQ_WORKER_ID: workerId,
       TQ_SERVICE_URL: e2e.url,
+      ...(logFile ? { TQ_LOG_LEVEL: "info" } : {}),
       ...extraEnv,
     },
-    stdio: "ignore",
+    stdio: ["ignore", out, out],
     cwd: REPO_ROOT,
     detached: false,
   });

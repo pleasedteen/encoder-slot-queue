@@ -544,6 +544,282 @@ function scenarioProcessIdentity(): void {
   );
 }
 
+/** Wait until the service stops answering (hard-kill is in progress). */
+async function waitForServiceDown(current: E2E): Promise<void> {
+  await waitFor(
+    async () => {
+      const res = await fetch(`${current.url}/health`).catch(() => null);
+      return res === null ? true : false;
+    },
+    8000,
+    "service never went down",
+  );
+}
+
+/** Read the durable attempt ids a worker used for a task. */
+async function attemptIds(current: E2E, taskId: string): Promise<string[]> {
+  const data = await getJson<{ attempts: AttemptRecord[] }>(current, `/tasks/${taskId}/attempts`);
+  return data.attempts.map((a) => a.id);
+}
+
+async function scenarioReportAcrossOutage(): Promise<void> {
+  section("Scenario H — reports survive a queue outage: pre-commit outage and lost-acknowledgement replay");
+
+  // ── H1: the service disappears BEFORE the result is committed, while the
+  // original lease is still valid. The worker must keep the lease alive and
+  // re-deliver the original result after recovery; the parked report must not
+  // block the freed channels from taking new work.
+  {
+    const env = (e2e = await setup({ channels: 2, leaseTtlMs: 1500 }));
+    // Slower parked-report cadence makes the "free channel keeps working while
+    // a report awaits delivery" ordering deterministic.
+    const worker = spawnWorker(env, "w-outage", { TQ_REPORT_RETRY_MS: "600" });
+
+    const taskA = await submit(env, {
+      source: "outage-a.mp4",
+      clipId: "outage-a",
+      simulation: { mode: "normal", durationMs: 300 },
+    });
+    const taskB = await submit(env, {
+      source: "outage-b.mp4",
+      clipId: "outage-b",
+      simulation: { mode: "normal", durationMs: 300 },
+    });
+    await waitFor(async () => (await occupiedSeats(env)) === 2, 10000, "both channels never occupied");
+
+    // Kill the service while both transcodes are still encoding: no result has
+    // been committed anywhere yet. The outage stays shorter than the lease TTL,
+    // so both original leases are valid when the service returns.
+    await new Promise((r) => setTimeout(r, 150));
+    await stopProcess(env.service!, "SIGKILL");
+    env.service = null;
+    await waitForServiceDown(env);
+    const killAt = Date.now();
+    await new Promise((r) => setTimeout(r, 600));
+
+    // Restart before the 1500ms lease horizon. The guards finish in the meantime
+    // and their outcomes sit parked in the worker (channels already released).
+    const restartAt = Date.now();
+    env.service = await startServiceProcess(env);
+    const outageMs = restartAt - killAt;
+    const idsABefore = await attemptIds(env, taskA.id);
+
+    // A new task must be claimable immediately even though A's report is parked.
+    const taskC = await submit(env, {
+      source: "outage-c.mp4",
+      clipId: "outage-c",
+      simulation: { mode: "normal", durationMs: 250 },
+    });
+    const cClaim = await waitFor(
+      async () => {
+        const t = await getTask(env, taskC.id);
+        return t.state === "running" || t.state === "succeeded" ? t : false;
+      },
+      8000,
+      "new task never started while reports were parked",
+    );
+    check(
+      "the freed channel accepted new work while A's report was awaiting delivery",
+      cClaim.state === "running",
+      `state=${cClaim.state}`,
+    );
+    check(
+      "the outage was shorter than the lease TTL so the original lease survived",
+      outageMs < env.leaseTtlMs,
+      `outageMs=${outageMs} ttlMs=${env.leaseTtlMs}`,
+    );
+
+    const doneA = await waitForTerminal(env, taskA.id, 15000);
+    const doneB = await waitForTerminal(env, taskB.id, 15000);
+    const doneC = await waitForTerminal(env, taskC.id, 15000);
+    const idsAAfter = await attemptIds(env, taskA.id);
+
+    check("task whose report crossed the outage succeeds once", doneA.state === "succeeded" && doneA.attempts === 1, `state=${doneA.state} attempts=${doneA.attempts}`);
+    check("the second parked report also succeeds once", doneB.state === "succeeded" && doneB.attempts === 1, `state=${doneB.state} attempts=${doneB.attempts}`);
+    check(
+      "the original attempt — not a re-claim — produced A's result",
+      idsABefore.length === 1 && idsAAfter.length === 1 && idsABefore[0] === idsAAfter[0] && doneA.result?.attemptId === idsABefore[0],
+      `before=${idsABefore.join(",")} after=${idsAAfter.join(",")} winner=${doneA.result?.attemptId}`,
+    );
+    const cEvents = await getJson<{ events: { at: number; kind: string }[] }>(env, `/tasks/${taskC.id}/events`);
+    const aEvents = await getJson<{ events: { at: number; kind: string }[] }>(env, `/tasks/${taskA.id}/events`);
+    const cClaimedAt = cEvents.events.find((e) => e.kind === "attempt_claimed")?.at ?? 0;
+    const aSucceededAt = aEvents.events.find((e) => e.kind === "task_succeeded")?.at ?? 0;
+    check(
+      "C was claimed on the free channel before A's parked report was confirmed",
+      cClaimedAt > 0 && aSucceededAt > 0 && cClaimedAt < aSucceededAt,
+      `cClaimedAt=${cClaimedAt} aSucceededAt=${aSucceededAt}`,
+    );
+    check("new work while reports were parked also completes once", doneC.state === "succeeded" && doneC.attempts === 1);
+    checkEqual("no channel leaks after the outage", await occupiedSeats(env), 0);
+
+    await stopProcess(worker, "SIGKILL");
+    await killTree(env);
+    e2e = null;
+  }
+
+  // ── H2: the result commits durably, but the acknowledgement is lost when the
+  // service crashes immediately after the commit. After restart — even once the
+  // old lease has expired — replaying the same report with the original lease
+  // confirms the same task exactly once. An expired, never-committed report is
+  // still rejected.
+  {
+    const env = (e2e = await setup({
+      channels: 1,
+      leaseTtlMs: 1000,
+      extraEnv: { TQ_CRASH_AFTER_COMPLETE: "1" },
+    }));
+    const worker = spawnWorker(env, "w-lostack", { TQ_REPORT_RETRY_MS: "300" });
+
+    const taskD = await submit(env, {
+      source: "lost-ack.mp4",
+      clipId: "lost-ack",
+      simulation: { mode: "normal", durationMs: 200 },
+    });
+    const idsBefore = await waitFor(
+      async () => {
+        const t = await getTask(env, taskD.id).catch(() => null);
+        if (!t || t.state !== "running") return false;
+        return attemptIds(env, taskD.id).catch(() => null);
+      },
+      10000,
+      "task D never started",
+    );
+
+    // The worker's completion triggers the crash hook: the commit is durable
+    // (WAL, synchronous=FULL) but the HTTP response is never sent.
+    await waitFor(async () => env.service !== null && !isAlive(env.service.pid!), 10000, "service never crashed after complete");
+    env.service = null;
+
+    // Let the original lease fully expire before bringing the service back,
+    // this time without the crash hook.
+    await new Promise((r) => setTimeout(r, env.leaseTtlMs + 500));
+    env.env = { ...env.env, TQ_CRASH_AFTER_COMPLETE: "0" };
+    env.service = await startServiceProcess(env);
+
+    // The task is already succeeded in the durable DB (the commit predates the
+    // crash), so wait specifically for the worker's parked replay to arrive
+    // rather than for a terminal state it already has.
+    await waitFor(
+      async () => {
+        const data = await getJson<{ events: { kind: string }[] }>(env, `/tasks/${taskD.id}/events`);
+        return data.events.some((e) => e.kind === "attempt_complete_replayed");
+      },
+      15000,
+      "the parked report was never replayed after restart",
+    );
+    const doneD = await getTask(env, taskD.id);
+    const attemptsD = await getJson<{ attempts: AttemptRecord[] }>(env, `/tasks/${taskD.id}/attempts`);
+    check(
+      "the committed result is confirmed after restart despite lease expiry",
+      doneD.state === "succeeded" && doneD.attempts === 1,
+      `state=${doneD.state} attempts=${doneD.attempts}`,
+    );
+    check(
+      "the task completed exactly once, on the original attempt",
+      attemptsD.attempts.length === 1 &&
+        attemptsD.attempts[0]?.status === "completed" &&
+        attemptsD.attempts[0]?.id === idsBefore[0] &&
+        doneD.winnerAttemptId === idsBefore[0],
+      attemptsD.attempts.map((a) => `${a.id}:${a.status}`).join(","),
+    );
+    const replayEvents = await getJson<{ events: { kind: string }[] }>(env, `/tasks/${taskD.id}/events`);
+    check(
+      "the restarted service recorded an idempotent replay rather than a second completion",
+      replayEvents.events.filter((e) => e.kind === "task_succeeded").length === 1 &&
+        replayEvents.events.some((e) => e.kind === "attempt_complete_replayed"),
+      replayEvents.events.map((e) => e.kind).join(","),
+    );
+
+    // Direct endpoint semantics: a manual claim completed normally establishes a
+    // committed result we can replay with the real token. An identical replay is
+    // a no-op success (also after the lease has expired); a divergent payload is
+    // a conflict.
+    const idemTask = await submit(env, { source: "idem-replay.mp4", clipId: "idem-replay", simulation: { durationMs: 50 } });
+    const idemClaim = (await env.client.claim("idem-claimant")) as {
+      claim: { attempt: { id: string; leaseToken: string } } | null;
+    };
+    check("an idempotency probe task was claimed directly", idemClaim.claim !== null);
+    const idemPayload = replayPayload({ result: null } as TaskRecord, { clipId: "idem-replay" });
+    const firstComplete = await env.client.complete(idemClaim.claim!.attempt.id, idemClaim.claim!.attempt.leaseToken, idemPayload);
+    checkEqual("the direct probe completes once", (firstComplete as unknown as TaskRecord).state, "succeeded");
+    await new Promise((r) => setTimeout(r, env.leaseTtlMs + 400));
+    const okReplay = await fetch(`${env.url}/attempts/${idemClaim.claim!.attempt.id}/complete`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ leaseToken: idemClaim.claim!.attempt.leaseToken, result: idemPayload }),
+    });
+    checkEqual("an identical report replays idempotently even after lease expiry", okReplay.status, 200);
+    const conflict = await fetch(`${env.url}/attempts/${idemClaim.claim!.attempt.id}/complete`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ leaseToken: idemClaim.claim!.attempt.leaseToken, result: { ...idemPayload, checksum: "f".repeat(64) } }),
+    });
+    checkEqual("a replayed report with a different result is rejected", conflict.status, 409);
+    const idemFinal = await getTask(env, idemTask.id);
+    check("the probe task still has exactly one winning attempt", idemFinal.state === "succeeded" && idemFinal.attempts === 1 && idemFinal.winnerAttemptId === idemClaim.claim!.attempt.id);
+
+    // Expired and NEVER committed: drive a lease to lapse, then attempt a late
+    // completion with the genuine token — it must be refused and the task must
+    // be taken over instead.
+    const taskE = await submit(env, {
+      source: "late-report.mp4",
+      clipId: "late-report",
+      simulation: { mode: "normal", durationMs: 50 },
+    });
+    const claimE = (await env.client.claim("late-claimant")) as {
+      claim: { attempt: { id: string; leaseToken: string } } | null;
+    };
+    check("a late-report attempt was claimed", claimE.claim !== null);
+    await stopProcess(worker, "SIGKILL");
+    await waitFor(
+      async () => (await getTask(env, taskE.id)).state === "queued",
+      8000,
+      "expired task was not requeued",
+    );
+    const late = await fetch(`${env.url}/attempts/${claimE.claim!.attempt.id}/complete`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ leaseToken: claimE.claim!.attempt.leaseToken, result: replayPayload(doneD, { clipId: "late-report" }) }),
+    });
+    const lateBody = (await late.json()) as { error?: { code?: string } };
+    check(
+      "an expired, never-committed report is rejected even with the real token",
+      late.status === 409 && (lateBody.error?.code === "lease_invalid" || lateBody.error?.code === "attempt_not_current"),
+      `status=${late.status} code=${lateBody.error?.code}`,
+    );
+    spawnWorker(env, "w-lostack-2");
+    const doneE = await waitForTerminal(env, taskE.id, 15000);
+    const attemptsE = await getJson<{ attempts: AttemptRecord[] }>(env, `/tasks/${taskE.id}/attempts`);
+    check(
+      "the rejected task is taken over on a fresh attempt and succeeds exactly once overall",
+      doneE.state === "succeeded" &&
+        doneE.attempts === 2 &&
+        attemptsE.attempts[0]?.id === claimE.claim!.attempt.id &&
+        attemptsE.attempts[0]?.status === "abandoned" &&
+        attemptsE.attempts[1]?.status === "completed" &&
+        doneE.winnerAttemptId === attemptsE.attempts[1]?.id,
+      `state=${doneE.state} attempts=${doneE.attempts} statuses=${attemptsE.attempts.map((a) => a.status).join(",")}`,
+    );
+
+    await killTree(env);
+    e2e = null;
+  }
+}
+
+function replayPayload(_task: TaskRecord | null, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    outputPath: "/tmp/replay.mp4",
+    checksum: "a".repeat(64),
+    frames: 12,
+    bytes: 12288,
+    clipId: "replay",
+    profile: "h264-720p",
+    simulatedDurationMs: 50,
+    ...overrides,
+  };
+}
+
 async function main(): Promise<void> {
   process.stdout.write(`\n\x1b[1mTranscode queue integration test\x1b[0m (pid ${process.pid})\n`);
   scenarioProcessIdentity();
@@ -554,6 +830,7 @@ async function main(): Promise<void> {
     ["concurrent claims", scenarioConcurrentClaims],
     ["restart reclaim", scenarioRestartReclaimsExpired],
     ["queue order/validation", scenarioQueuedOrderAndValidation],
+    ["reports across outage", scenarioReportAcrossOutage],
   ];
   for (const [name, fn] of scenarios) {
     try {

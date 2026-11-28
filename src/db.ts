@@ -576,6 +576,26 @@ export class Store {
     });
   }
 
+  /**
+   * Compare the worker-submitted payload with a previously stored result. The
+   * service-assigned fields (attemptId/attemptNo/workerId/completedAt) are not
+   * part of the wire payload, so only worker-controlled fields are compared.
+   */
+  private resultMatches(
+    stored: TranscodeResult,
+    incoming: Omit<TranscodeResult, "attemptId" | "attemptNo" | "workerId" | "completedAt">,
+  ): boolean {
+    return (
+      stored.outputPath === incoming.outputPath &&
+      stored.checksum === incoming.checksum &&
+      stored.frames === incoming.frames &&
+      stored.bytes === incoming.bytes &&
+      stored.clipId === incoming.clipId &&
+      stored.profile === incoming.profile &&
+      stored.simulatedDurationMs === incoming.simulatedDurationMs
+    );
+  }
+
   /** Finalize an attempt: only a live lease on the current attempt of a running task may win. */
   complete(
     attemptId: string,
@@ -584,16 +604,64 @@ export class Store {
     now = Date.now(),
   ): TaskRecord {
     return this.tx(() => {
-      const row = this.validateLease(attemptId, leaseToken, now);
+      // Token validation happens before the status check so that a replayed
+      // report carrying the original lease can reach the idempotent branch
+      // below even after the lease itself has expired.
+      const row = this.db
+        .prepare(`SELECT ${ATTEMPT_COLUMNS} FROM attempts WHERE id = ?`)
+        .get(attemptId) as unknown as AttemptRow | undefined;
+      if (!row) throw new StoreError("not_found", `attempt ${attemptId} not found`, 404);
+      const tokenRow = this.db
+        .prepare(`SELECT lease_token_hash AS h FROM attempts WHERE id = ?`)
+        .get(attemptId) as unknown as { h: string };
+      if (tokenRow.h !== hashToken(leaseToken)) {
+        throw new StoreError("lease_invalid", "lease token does not match this attempt", 409);
+      }
       const task = this.db
         .prepare(
-          `SELECT id, state, current_attempt_id AS currentAttemptId FROM tasks WHERE id = ?`,
+          `SELECT id, state, current_attempt_id AS currentAttemptId,
+                  winner_attempt_id AS winnerAttemptId FROM tasks WHERE id = ?`,
         )
         .get(row.taskId) as unknown as {
         id: string;
         state: TaskState;
         currentAttemptId: string | null;
+        winnerAttemptId: string | null;
       };
+
+      // Idempotent replay. The first report committed and the task completed,
+      // but the HTTP acknowledgement was lost (service crash/restart). The
+      // worker retries with the same original lease token and the exact same
+      // result: confirm it again without mutating any state, so the task is
+      // completed exactly once. Lease expiry is deliberately irrelevant here —
+      // the commit already happened. A divergent payload is a conflict.
+      if (row.status === "completed") {
+        const stored = parseJson<TranscodeResult>(row.result);
+        if (
+          task.state === "succeeded" &&
+          task.winnerAttemptId === attemptId &&
+          stored !== null &&
+          this.resultMatches(stored, result)
+        ) {
+          this.event("attempt_complete_replayed", row.taskId, attemptId, row.workerId, {
+            attemptNo: row.attemptNo,
+          }, now);
+          return this.getTask(row.taskId)!;
+        }
+        throw new StoreError(
+          "invalid_state",
+          "attempt already completed; a duplicate report with a conflicting result is rejected",
+          409,
+        );
+      }
+
+      if (row.status !== "running") {
+        throw new StoreError("lease_invalid", `attempt is ${row.status}, lease is no longer active`, 409);
+      }
+      if (row.leaseExpiresAt <= now) {
+        // Expired and never committed: the reaper owns this attempt now.
+        throw new StoreError("lease_invalid", "lease has expired", 409);
+      }
       if (task.state !== "running") {
         throw new StoreError("invalid_state", `task is ${task.state}; cannot complete`, 409);
       }

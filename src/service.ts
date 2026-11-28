@@ -385,6 +385,13 @@ export async function startService(
                 simulatedDurationMs: num(r.simulatedDurationMs, "result.simulatedDurationMs", { min: 0 })!,
               };
               const task = store.complete(attemptId, leaseToken, result);
+              // Test-only fault injection: simulate losing the acknowledgement
+              // immediately after the result transaction committed durably. The
+              // worker sees a dead connection and must replay the same report.
+              if (config.crashAfterComplete) {
+                log("test_hook.crash_after_complete", { attemptId, taskId: task.id });
+                process.kill(process.pid, "SIGKILL");
+              }
               json(res, 200, task);
               return;
             }

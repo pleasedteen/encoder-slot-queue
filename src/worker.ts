@@ -21,6 +21,28 @@ interface InFlight {
   leaseLost: boolean;
 }
 
+/**
+ * A terminal outcome whose report never got an acknowledgement because the
+ * queue service was unreachable. Parked reports do NOT occupy a channel or a
+ * claim slot — the guard has exited and released its kernel seat — so the
+ * worker keeps claiming new work while retrying delivery in the background.
+ * Heartbeats here keep the original lease alive across a short outage, letting
+ * the same attempt's result be confirmed once the service recovers.
+ */
+interface PendingReport {
+  attemptId: string;
+  taskId: string;
+  leaseToken: string;
+  kind: "complete" | "fail" | "release";
+  result?: GuardOutcome;
+  reason?: string;
+  timer: NodeJS.Timeout;
+  expiresAt: number;
+}
+
+/** A terminal report is retried at most this long before it is abandoned. */
+const REPORT_PARK_LIFETIME_MS = 10 * 60_000;
+
 function log(msg: string, extra: Record<string, unknown> = {}): void {
   process.stdout.write(JSON.stringify({ at: new Date().toISOString(), role: "worker", msg, ...extra }) + "\n");
 }
@@ -45,11 +67,15 @@ export interface WorkerOptions {
   channels: number;
   killGuardsOnExit: boolean;
   heartbeatFallbackMs: number;
+  reportRetryMs: number;
 }
 
 export async function runWorker(options: WorkerOptions): Promise<void> {
   const client = new ApiClient(options.serviceUrl, 5000);
   const inFlight = new Map<string, InFlight>();
+  // Parked reports are intentionally excluded from the concurrency limit: the
+  // channel they used is already free for the next task.
+  const pendingReports = new Map<string, PendingReport>();
   let stopping = false;
   let fatal: Error | null = null;
 
@@ -60,6 +86,128 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
       clearInterval(entry.heartbeatTimer);
       entry.heartbeatTimer = null;
     }
+  };
+
+  const buildReport = (
+    outcome: GuardOutcome | null,
+  ): PendingReport["kind"] | null => {
+    if (outcome?.status === "completed" && outcome.result) return "complete";
+    if (outcome?.status === "aborted") return "release";
+    return "fail";
+  };
+
+  const sendReport = async (p: PendingReport): Promise<void> => {
+    if (p.kind === "complete" && p.result) {
+      const result = p.result as Extract<GuardOutcome, { status: "completed" }>;
+      await client.complete(p.attemptId, p.leaseToken, result.result);
+    } else if (p.kind === "release") {
+      await client.release(p.attemptId, p.leaseToken, p.reason ?? "guard aborted before channel");
+    } else {
+      const error =
+        p.result && "error" in p.result
+          ? p.result.error
+          : "guard exited without an outcome";
+      await client.fail(p.attemptId, p.leaseToken, error.slice(0, 4000));
+    }
+  };
+
+  const dropPending = (attemptId: string): void => {
+    const parked = pendingReports.get(attemptId);
+    if (parked) {
+      clearInterval(parked.timer);
+      pendingReports.delete(attemptId);
+    }
+  };
+
+  /**
+   * Deliver a terminal report in the background while the service is flapping.
+   * Every tick first heartbeats to keep the original lease live, then retries
+   * the report. On success (including an idempotent replay after the service
+   * restarted) the parked entry is removed. A definitive 4xx/404 means the
+   * lease was reclaimed and the queue now owns the task: stop retrying.
+   */
+  const parkReport = (
+    entry: InFlight,
+    outcome: GuardOutcome | null,
+    firstError: string,
+  ): void => {
+    const attempt = entry.claimed.attempt;
+    const kind = buildReport(outcome);
+    if (!kind) return;
+    const parked: PendingReport = {
+      attemptId: attempt.id,
+      taskId: entry.claimed.task.id,
+      leaseToken: attempt.leaseToken,
+      kind,
+      result: outcome ?? undefined,
+      reason: outcome?.status === "aborted" ? outcome.reason : undefined,
+      timer: null as unknown as NodeJS.Timeout,
+      expiresAt: Date.now() + REPORT_PARK_LIFETIME_MS,
+    };
+    pendingReports.set(attempt.id, parked);
+    log("attempt.report_parked", {
+      attemptId: attempt.id,
+      taskId: entry.claimed.task.id,
+      kind,
+      message: firstError,
+      parked: pendingReports.size,
+    });
+
+    parked.timer = setInterval(() => {
+      void (async () => {
+        if (stopping || Date.now() > parked.expiresAt) {
+          dropPending(attempt.id);
+          return;
+        }
+        try {
+          // Keep the original lease alive while the service is reachable. A 409
+          // here is non-fatal and must NOT stop delivery: the authoritative
+          // complete() call below still succeeds idempotently if the result was
+          // already committed, even when the lease has since expired.
+          await client.heartbeat(attempt.id, attempt.leaseToken);
+        } catch (hbErr) {
+          if (hbErr instanceof ApiError) {
+            // Lease gone / attempt unknown — let the report itself decide. An
+            // already-committed result will replay; a never-committed one will
+            // be rejected by the queue as required.
+          } else if (hbErr instanceof NetworkError) {
+            // Service still unreachable: leave the outcome parked and try again.
+            return;
+          }
+        }
+        try {
+          await sendReport(parked);
+          dropPending(attempt.id);
+          log("attempt.report_delivered_after_retry", {
+            attemptId: attempt.id,
+            taskId: entry.claimed.task.id,
+            kind,
+            parked: pendingReports.size,
+          });
+        } catch (err) {
+          if (err instanceof ApiError && (err.status === 409 || err.status === 404)) {
+            // Lease reclaimed (or the attempt is otherwise terminal): the queue
+            // now owns this task. An expired, never-committed report is refused
+            // here exactly as required, and the task will run again.
+            dropPending(attempt.id);
+            log("attempt.parked_report_rejected", {
+              attemptId: attempt.id,
+              code: err.code,
+              message: err.message,
+            });
+            return;
+          }
+          if (err instanceof NetworkError) {
+            // Still no service; keep the report parked.
+            return;
+          }
+          dropPending(attempt.id);
+          fatal = err instanceof Error ? err : new Error(String(err));
+          log("parked.report_fatal", { attemptId: attempt.id, message: (err as Error).message });
+        }
+      })();
+    }, options.reportRetryMs);
+    parked.timer.unref();
   };
 
   const finish = async (attemptId: string, entry: InFlight, outcome: GuardOutcome | null, exit: { code: number | null; signal: NodeJS.Signals | null }) => {
@@ -74,7 +222,13 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
       return;
     }
 
-    if (entry.leaseLost) {
+    // A completed transcode always gets a chance to report, even if the
+    // in-flight heartbeat saw a 409 during the outage: if the result was already
+    // committed before the acknowledgement was lost, the queue replays it
+    // idempotently; only a genuinely reclaimed, never-committed attempt is
+    // refused (and then retried/re-queued) by the server. Non-completion outcomes
+    // on a lost lease belong to the reaper, so they are not reported.
+    if (entry.leaseLost && !(outcome?.status === "completed" && outcome.result)) {
       log("attempt.lease_lost", { attemptId, taskId: entry.claimed.task.id });
       return;
     }
@@ -103,9 +257,12 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
         return;
       }
       if (err instanceof NetworkError) {
-        // Service is unreachable. Keep the outcome on disk; the queue service
-        // will reclaim on lease expiry, so a lost report is safe.
-        log("attempt.report_unreachable", { attemptId, message: err.message });
+        // Service is unreachable at report time. The guard has exited and its
+        // channel is already released by the kernel, so this report must not
+        // hold a claim slot: park it and keep delivering in the background while
+        // the claim loop takes new work. The durable outcome on disk plus the
+        // original lease token are all we need to confirm the same result later.
+        parkReport(entry, outcome, err.message);
         return;
       }
       throw err;
@@ -221,7 +378,9 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
   const shutdown = async () => {
     if (stopping) return;
     stopping = true;
-    log("worker.stopping", { inFlight: inFlight.size, killGuards: options.killGuardsOnExit });
+    log("worker.stopping", { inFlight: inFlight.size, parked: pendingReports.size, killGuards: options.killGuardsOnExit });
+    for (const parked of pendingReports.values()) clearInterval(parked.timer);
+    pendingReports.clear();
     if (options.killGuardsOnExit) {
       for (const entry of inFlight.values()) {
         stopHeartbeat(entry);
@@ -269,6 +428,7 @@ export function workerOptionsFromConfig(overrides: Partial<WorkerOptions> = {}):
     // and models a vanished worker; the queue then reclaims on lease expiry.
     killGuardsOnExit: process.env.TQ_KILL_GUARDS_ON_EXIT !== "0",
     heartbeatFallbackMs: config.heartbeatMs,
+    reportRetryMs: config.reportRetryMs,
     ...overrides,
   };
 }
