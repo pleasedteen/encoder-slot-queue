@@ -5,7 +5,15 @@ import { URL } from "node:url";
 import { loadConfig, type Config } from "./config.js";
 import { Store, StoreError } from "./db.js";
 import { readOccupiedSeats } from "./seats.js";
-import { signalGroupIfMatches, sleep } from "./process.js";
+import { processIdentityMatches, signalGroupIfMatches, sleep } from "./process.js";
+import { AuthError, authorize, classifyEndpoint } from "./auth.js";
+import {
+  RegistrationError,
+  verifyProcOwnership,
+  verifySeatOwnership,
+  type ProcRegistration,
+  type SeatRegistration,
+} from "./registration.js";
 import type {
   ApiErrorBody,
   ClaimedTask,
@@ -45,6 +53,14 @@ function errorBody(err: unknown): { status: number; body: ApiErrorBody } {
       status: err.status,
       body: { error: { code: err.code, message: err.message, details: err.details } },
     };
+  }
+  if (err instanceof AuthError) {
+    return { status: err.status, body: { error: { code: err.code, message: err.message } } };
+  }
+  if (err instanceof RegistrationError) {
+    // All registration refusals are conflicts: the lease is fine, but the
+    // process/seat facts do not belong to this attempt.
+    return { status: 409, body: { error: { code: err.code, message: err.message } } };
   }
   if (err instanceof StoreError) {
     return { status: err.httpStatus, body: { error: { code: err.code, message: err.message } } };
@@ -189,9 +205,39 @@ export async function startService(
     }
   };
 
+  /**
+   * Final gate before a reclaim signal. The attempt row has already been closed
+   * at this point, but a signal is only sent when:
+   *   - the group leader still has the exact kernel start time we registered
+   *     (defeats PID reuse), and
+   *   - no other still-live attempt has bound that group.
+   * Everything else suppresses the kill while the queue still moves on.
+   */
+  const isSafeToReapGroup = (
+    target: { attemptId: string; pgid: number; pidStart: string | null },
+    liveBindings: { attemptId: string; pgid: number; pidStart: string | null }[],
+  ): boolean => {
+    if (target.pidStart === null || target.pidStart === "") {
+      log("reaper.kill_suppressed", { reason: "no registered start time", ...target });
+      return false;
+    }
+    if (!processIdentityMatches(target.pgid, target.pidStart)) {
+      log("reaper.kill_suppressed", { reason: "identity mismatch (PID reused)", ...target });
+      return false;
+    }
+    const foreignOwner = liveBindings.find(
+      (b) => b.pgid === target.pgid && b.attemptId !== target.attemptId,
+    );
+    if (foreignOwner) {
+      log("reaper.kill_suppressed", { reason: "group owned by another live attempt", ...target, foreignOwner });
+      return false;
+    }
+    return true;
+  };
+
   const reapOnce = (): void => {
     const now = Date.now();
-    const reaped = store.reapExpired(now, killAttemptProcess);
+    const reaped = store.reapExpired(now, killAttemptProcess, isSafeToReapGroup);
     if (reaped.length > 0) {
       reclaimed += reaped.filter((r) => r.taskRequeued).length;
       store.metaSet("reclaimed_total", String(reclaimed));
@@ -240,6 +286,15 @@ export async function startService(
         const segments = url.pathname.split("/").filter(Boolean);
         const method = req.method ?? "GET";
 
+        // Authorization boundary. Submission/observation stays open to
+        // submitter tokens; claiming and attempt control require a worker
+        // token, so untrusted HTTP clients cannot drive execution or registers.
+        authorize(
+          req.headers,
+          classifyEndpoint(method, segments),
+          { submitter: config.submitterTokens, worker: config.workerTokens },
+        );
+
         if (segments.length === 0 || (segments.length === 1 && segments[0] === "health")) {
           json(res, 200, { ok: true, service: "transcode-queue", startedAt });
           return;
@@ -253,6 +308,12 @@ export async function startService(
             heartbeatMs: config.heartbeatMs,
             fixtureJournalPath: config.fixtureJournalPath,
             jobDir: config.jobDir,
+            // Never echo the bearer tokens themselves; only their configuration.
+            auth: {
+              submitterTokenCount: config.submitterTokens.length,
+              workerTokenCount: config.workerTokens.length,
+              credentialsPath: config.credentialsPath,
+            },
           });
           return;
         }
@@ -361,14 +422,32 @@ export async function startService(
               const pid = num(info.pid, "proc.pid", { min: 1 })!;
               const pgid = num(info.pgid, "proc.pgid", { min: 1 })!;
               const pidStart = str(info.pidStart, "proc.pidStart", { max: 64 })!;
-              store.registerProc(attemptId, leaseToken, { pid, pgid, pidStart });
+              const procInfo: ProcRegistration = { pid, pgid, pidStart };
+
+              // Only a process the calling worker actually started may be
+              // registered for this attempt. Parentage is verified against the
+              // live /proc process tree, not request-supplied fields.
+              verifyProcOwnership(procInfo);
+              store.registerProc(attemptId, leaseToken, procInfo);
+
               const seatInfo = body.seat as Record<string, unknown> | undefined;
               if (seatInfo) {
                 const seat = num(seatInfo.seat, "seat.seat", { min: 0, max: 63 })!;
                 const scope = str(seatInfo.scope, "seat.scope", { max: 64 })!;
                 const seatPid = num(seatInfo.pid, "seat.pid", { min: 1 })!;
                 const seatPidStart = str(seatInfo.pidStart, "seat.pidStart", { max: 64 })!;
-                store.registerSeat(attemptId, leaseToken, { seat, scope, pid: seatPid, pidStart: seatPidStart });
+                if (scope !== config.channelScope) {
+                  throw new HttpError(409, "seat_foreign_process", "seat scope does not match this service");
+                }
+                if (seat >= config.channels) {
+                  throw new HttpError(409, "seat_foreign_process", "seat number exceeds the configured capacity");
+                }
+                const seatReg: SeatRegistration = { seat, scope, pid: seatPid, pidStart: seatPidStart };
+                // Kernel fact: the abstract socket must really be held by this
+                // guard process right now. A duplicate registration that names a
+                // different holder is refused before it can touch the database.
+                verifySeatOwnership(seatReg, procInfo);
+                store.registerSeat(attemptId, leaseToken, seatReg);
               }
               json(res, 200, { ok: true });
               return;

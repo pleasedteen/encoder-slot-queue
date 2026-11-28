@@ -21,6 +21,7 @@ import type { TranscodeResult } from "./types.js";
 
 interface GuardEnv {
   serviceUrl: string;
+  workerToken: string;
   scope: string;
   capacity: number;
   attemptId: string;
@@ -46,6 +47,7 @@ function readEnv(): GuardEnv {
   };
   return {
     serviceUrl: need("TQ_SERVICE_URL"),
+    workerToken: e.TQ_WORKER_TOKEN ?? "",
     scope: need("TQ_CHANNEL_SCOPE"),
     capacity: Number(need("TQ_CHANNELS")),
     attemptId: need("TQ_ATTEMPT_ID"),
@@ -88,7 +90,7 @@ async function main(): Promise<void> {
   const workDir = path.join(env.jobDir, env.attemptId);
   fs.mkdirSync(workDir, { recursive: true });
   const outcomePath = path.join(workDir, "outcome.json");
-  const client = new ApiClient(env.serviceUrl, 4000);
+  const client = new ApiClient(env.serviceUrl, 4000, env.workerToken);
 
   const stat = readProcStat(process.pid);
   if (!stat) throw new Error("cannot read own /proc stat");
@@ -171,12 +173,17 @@ async function main(): Promise<void> {
   const seatDeadline = Date.now() + 60_000;
   for (;;) {
     try {
-      await client.started(env.attemptId, env.leaseToken, self, {
-        seat: seatNo,
-        scope: env.scope,
-        pid: process.pid,
-        pidStart: self.pidStart,
-      });
+      await client.started(
+        env.attemptId,
+        env.leaseToken,
+        self,
+        {
+          seat: seatNo,
+          scope: env.scope,
+          pid: process.pid,
+          pidStart: self.pidStart,
+        },
+      );
       registration = "ok";
       break;
     } catch (err) {

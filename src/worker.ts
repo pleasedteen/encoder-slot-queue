@@ -45,10 +45,12 @@ export interface WorkerOptions {
   channels: number;
   killGuardsOnExit: boolean;
   heartbeatFallbackMs: number;
+  /** Bearer token presented on every worker-facing API call. */
+  workerToken: string;
 }
 
 export async function runWorker(options: WorkerOptions): Promise<void> {
-  const client = new ApiClient(options.serviceUrl, 5000);
+  const client = new ApiClient(options.serviceUrl, 5000, options.workerToken);
   const inFlight = new Map<string, InFlight>();
   let stopping = false;
   let fatal: Error | null = null;
@@ -126,6 +128,7 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
       TQ_LEASE_TOKEN: attempt.leaseToken,
       TQ_ATTEMPT_NO: String(attempt.attemptNo),
       TQ_WORKER_ID: options.workerId,
+      TQ_WORKER_TOKEN: options.workerToken,
       TQ_JOB_DIR: options.jobDir,
       TQ_SOURCE: claimed.task.source,
       TQ_PROFILE: claimed.task.profile,
@@ -139,7 +142,8 @@ export async function runWorker(options: WorkerOptions): Promise<void> {
     };
 
     // Detached: guard leads its own process group so it survives worker death
-    // and can be killed as a unit by the queue reaper.
+    // and can be killed as a unit by the queue reaper. The service verifies the
+    // worker->guard parentage directly from the /proc process tree.
     const guard = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", "--import", "tsx", CHANNEL_GUARD_SRC], {
       env,
       detached: true,
@@ -269,6 +273,7 @@ export function workerOptionsFromConfig(overrides: Partial<WorkerOptions> = {}):
     // and models a vanished worker; the queue then reclaims on lease expiry.
     killGuardsOnExit: process.env.TQ_KILL_GUARDS_ON_EXIT !== "0",
     heartbeatFallbackMs: config.heartbeatMs,
+    workerToken: config.workerToken,
     ...overrides,
   };
 }

@@ -182,6 +182,10 @@ export interface ReapedAttempt {
   pidStart: string | null;
   taskRequeued: boolean;
   taskFailed: boolean;
+  /** Whether the reaper actually signalled the registered group. */
+  killed: boolean;
+  /** True when the safety gate refused to signal (PID reuse / foreign owner). */
+  killSuppressed: boolean;
 }
 
 export class Store {
@@ -538,7 +542,13 @@ export class Store {
     });
   }
 
-  /** Register the supervising process group before it can hold a channel. */
+  /**
+   * Register the supervising process group before it can hold a channel.
+   * The binding is immutable: a second registration for the same attempt must
+   * repeat the exact same identity (idempotent retry), otherwise it is rejected
+   * so a duplicate call can never replace the process the reaper would kill.
+   * A group may only be bound to one live attempt at a time.
+   */
   registerProc(
     attemptId: string,
     leaseToken: string,
@@ -546,11 +556,37 @@ export class Store {
     now = Date.now(),
   ): void {
     this.tx(() => {
-      this.validateLease(attemptId, leaseToken, now);
+      const row = this.validateLease(attemptId, leaseToken, now);
+      if (row.pid !== null && row.pgid !== null && row.pidStart !== null) {
+        if (row.pid === info.pid && row.pgid === info.pgid && row.pidStart === info.pidStart) {
+          return; // idempotent re-registration of the very same process
+        }
+        throw new StoreError(
+          "conflict",
+          `attempt ${attemptId} already binds process group ${row.pgid}; duplicate registration cannot replace it`,
+          409,
+        );
+      }
+      // One process group can only ever be registered for one live attempt:
+      // otherwise a later reclaim could signal a group another valid attempt
+      // still relies on.
+      const clash = this.db
+        .prepare(
+          `SELECT id FROM attempts
+           WHERE pgid = ? AND id != ? AND status IN ('running', 'reclaiming')`,
+        )
+        .get(info.pgid, attemptId) as unknown as { id: string } | undefined;
+      if (clash) {
+        throw new StoreError(
+          "conflict",
+          `process group ${info.pgid} is already bound to attempt ${clash.id}`,
+          409,
+        );
+      }
       this.db
         .prepare(`UPDATE attempts SET pid = ?, pgid = ?, pid_start = ? WHERE id = ?`)
         .run(info.pid, info.pgid, info.pidStart, attemptId);
-      this.event("proc_registered", null, attemptId, null, info, now);
+      this.event("proc_registered", row.taskId, attemptId, row.workerId, info, now);
     });
   }
 
@@ -563,6 +599,36 @@ export class Store {
   ): void {
     this.tx(() => {
       const row = this.validateLease(attemptId, leaseToken, now);
+      if (row.seatPid !== null && row.seatPidStart !== null) {
+        if (
+          row.seat === info.seat &&
+          row.seatScope === info.scope &&
+          row.seatPid === info.pid &&
+          row.seatPidStart === info.pidStart
+        ) {
+          return; // idempotent seat backfill after a retry
+        }
+        throw new StoreError(
+          "conflict",
+          `attempt ${attemptId} already holds seat ${row.seat} via pid ${row.seatPid}; it cannot be re-bound`,
+          409,
+        );
+      }
+      // The seat's owning process must belong to the process group registered
+      // for this attempt. A stranger process cannot be registered as the holder.
+      if (
+        row.pgid !== null &&
+        row.pidStart !== null &&
+        !(info.pid === row.pid && info.pidStart === row.pidStart)
+      ) {
+        // Allow the exact guard pid; any other pid is rejected here and must
+        // also be confirmed as a group member by the service before reaching us.
+        throw new StoreError(
+          "conflict",
+          `seat holder pid ${info.pid} is not the registered guard (pid ${row.pid}, pgid ${row.pgid})`,
+          409,
+        );
+      }
       this.db
         .prepare(
           `UPDATE attempts SET seat = ?, seat_scope = ?, seat_pid = ?, seat_pid_start = ?,
@@ -574,6 +640,17 @@ export class Store {
         pid: info.pid,
       }, now);
     });
+  }
+
+  /** Process-group bindings of every attempt still considered live. */
+  liveGroupBindings(): { attemptId: string; pgid: number; pidStart: string | null }[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id AS attemptId, pgid, pid_start AS pidStart FROM attempts
+         WHERE status IN ('running', 'reclaiming') AND pgid IS NOT NULL`,
+      )
+      .all() as unknown as { attemptId: string; pgid: number; pidStart: string | null }[];
+    return rows;
   }
 
   /** Finalize an attempt: only a live lease on the current attempt of a running task may win. */
@@ -719,8 +796,21 @@ export class Store {
    * Reap every attempt whose lease lapsed. Kills are executed after the state
    * transition commits; the killer is supplied by the caller so process control
    * stays out of the persistence layer.
+   *
+   * `isSafeToKill` is invoked with the about-to-be-reaped attempt's group plus
+   * every still-live group binding. Returning false (e.g. the PID was reused,
+   * or another valid attempt now owns that group) suppresses the signal while
+   * the attempt is still closed and the task still moves on, so a reclaim can
+   * never kill an unrelated process or another attempt's process group.
    */
-  reapExpired(now: number, kill: (pgid: number, pidStart: string | null) => void): ReapedAttempt[] {
+  reapExpired(
+    now: number,
+    kill: (pgid: number, pidStart: string | null) => void,
+    isSafeToKill?: (
+      target: { attemptId: string; pgid: number; pidStart: string | null },
+      liveBindings: { attemptId: string; pgid: number; pidStart: string | null }[],
+    ) => boolean,
+  ): ReapedAttempt[] {
     const expired = this.db
       .prepare(
         `SELECT id, task_id AS taskId, attempt_no AS attemptNo, pgid, pid_start AS pidStart,
@@ -790,7 +880,29 @@ export class Store {
         return { taskRequeued, taskFailed };
       });
       if (!outcome) continue;
-      if (row.pgid) kill(row.pgid, row.pidStart);
+      let killed = false;
+      let killSuppressed = false;
+      if (row.pgid) {
+        // Re-read the live bindings inside the loop (after our own commit) so a
+        // group freshly registered by another attempt is never signalled.
+        const liveBindings = this.liveGroupBindings();
+        const safe =
+          isSafeToKill?.(
+            { attemptId: row.id, pgid: row.pgid, pidStart: row.pidStart },
+            liveBindings,
+          ) ?? true;
+        if (safe) {
+          kill(row.pgid, row.pidStart);
+          killed = true;
+        } else {
+          killSuppressed = true;
+          this.event("reaper_kill_suppressed", row.taskId, row.id, row.workerId, {
+            attemptNo: row.attemptNo,
+            pgid: row.pgid,
+            reason: "group identity no longer matches the registered process or another live attempt owns it",
+          }, now);
+        }
+      }
       reaped.push({
         attemptId: row.id,
         taskId: row.taskId,
@@ -798,6 +910,8 @@ export class Store {
         pgid: row.pgid,
         pidStart: row.pidStart,
         ...outcome,
+        killed,
+        killSuppressed,
       });
     }
     return reaped;

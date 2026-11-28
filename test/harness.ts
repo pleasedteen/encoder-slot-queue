@@ -17,11 +17,41 @@ export interface E2E {
   leaseTtlMs: number;
   serviceLog: string;
   client: ApiClient;
+  submitterClient: ApiClient;
+  workerToken: string;
+  submitterToken: string;
   children: ChildProcess[];
   service: ChildProcess | null;
   journalPath: string;
   jobDir: string;
   env: NodeJS.ProcessEnv;
+}
+
+export interface RoleTokens {
+  submitter: string[];
+  worker: string[];
+}
+
+export function credentialsFile(dir: string): string {
+  return path.join(dir, "credentials.json");
+}
+
+export function readCredentials(dir: string): RoleTokens {
+  const raw = JSON.parse(fs.readFileSync(credentialsFile(dir), "utf8")) as RoleTokens;
+  return { submitter: raw.submitter, worker: raw.worker };
+}
+
+/** Authenticated fetch wrapper; defaults to the worker role. */
+export function authFetch(
+  e2e: E2E,
+  pathname: string,
+  init: RequestInit = {},
+  role: "worker" | "submitter" = "worker",
+): Promise<Response> {
+  const token = role === "worker" ? e2e.workerToken : e2e.submitterToken;
+  const headers = new Headers(init.headers);
+  headers.set("authorization", `Bearer ${token}`);
+  return fetch(`${e2e.url}${pathname}`, { ...init, headers });
 }
 
 export function makeTempDir(): string {
@@ -47,6 +77,8 @@ export async function setup(options: {
   channels?: number;
   leaseTtlMs?: number;
   port?: number;
+  /** Fixed tokens; when omitted the service generates and persists them. */
+  tokens?: { submitter: string; worker: string };
 } = {}): Promise<E2E> {
   const dir = makeTempDir();
   const port = options.port ?? 20000 + Math.floor(Math.random() * 20000);
@@ -54,6 +86,10 @@ export async function setup(options: {
   const leaseTtlMs = options.leaseTtlMs ?? 1200;
   const scope = `tqe2e-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
   const env = baseEnv(dir, port, channels, scope, leaseTtlMs);
+  if (options.tokens) {
+    env.TQ_SUBMITTER_TOKENS = options.tokens.submitter;
+    env.TQ_WORKER_TOKENS = options.tokens.worker;
+  }
   const e2e: E2E = {
     dir,
     port,
@@ -63,6 +99,9 @@ export async function setup(options: {
     leaseTtlMs,
     serviceLog: path.join(dir, "service.log"),
     client: new ApiClient(`http://127.0.0.1:${port}`),
+    submitterClient: new ApiClient(`http://127.0.0.1:${port}`),
+    workerToken: "",
+    submitterToken: "",
     children: [],
     service: null,
     journalPath: path.join(dir, "fixture-journal.jsonl"),
@@ -70,6 +109,14 @@ export async function setup(options: {
     env,
   };
   e2e.service = await startServiceProcess(e2e);
+  let persisted: RoleTokens | null = null;
+  if (!options.tokens) {
+    persisted = readCredentials(dir);
+  }
+  e2e.workerToken = options.tokens?.worker ?? persisted!.worker[0]!;
+  e2e.submitterToken = options.tokens?.submitter ?? persisted!.submitter[0]!;
+  e2e.client = new ApiClient(`http://127.0.0.1:${port}`, 5000, e2e.workerToken);
+  e2e.submitterClient = new ApiClient(`http://127.0.0.1:${port}`, 5000, e2e.submitterToken);
   return e2e;
 }
 
@@ -86,13 +133,13 @@ export async function startServiceProcess(e2e: E2E): Promise<ChildProcess> {
   }, 15000, "service did not become healthy");
   return child;
 }
-
 export function spawnWorker(e2e: E2E, workerId: string, extraEnv: NodeJS.ProcessEnv = {}): ChildProcess {
   const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", "--import", "tsx", path.join(REPO_ROOT, "src", "worker.ts")], {
     env: {
       ...e2e.env,
       TQ_WORKER_ID: workerId,
       TQ_SERVICE_URL: e2e.url,
+      TQ_WORKER_TOKEN: e2e.workerToken,
       ...extraEnv,
     },
     stdio: "ignore",
@@ -127,23 +174,28 @@ export async function waitFor<T>(
 }
 
 export async function submit(e2e: E2E, body: Record<string, unknown>): Promise<TaskRecord> {
-  const res = await fetch(`${e2e.url}/tasks`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-  });
+  const res = await authFetch(
+    e2e,
+    "/tasks",
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    },
+    "submitter",
+  );
   if (!res.ok) throw new Error(`submit failed: ${res.status} ${await res.text()}`);
   return (await res.json()) as TaskRecord;
 }
 
 export async function getTask(e2e: E2E, id: string): Promise<TaskRecord> {
-  const res = await fetch(`${e2e.url}/tasks/${id}`);
+  const res = await authFetch(e2e, `/tasks/${id}`, {}, "submitter");
   if (!res.ok) throw new Error(`get task failed: ${res.status}`);
   return (await res.json()) as TaskRecord;
 }
 
 export async function getJson<T = Record<string, unknown>>(e2e: E2E, pathname: string): Promise<T> {
-  const res = await fetch(`${e2e.url}${pathname}`);
+  const res = await authFetch(e2e, pathname, {}, "worker");
   if (!res.ok) throw new Error(`GET ${pathname} failed: ${res.status} ${await res.text()}`);
   return (await res.json()) as T;
 }

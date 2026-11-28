@@ -38,6 +38,9 @@ const clipId = process.env.TQ_CLIP_ID ?? "clip";
 const profile = process.env.TQ_PROFILE ?? "h264-720p";
 const seat = envNum("TQ_SEAT", 0);
 const workDir = process.env.TQ_WORK_DIR ?? path.join(process.cwd(), ".job");
+// The work directory must exist before any output is written; a guard that
+// forgot to hand us TQ_WORK_DIR must not crash on the missing fallback path.
+fs.mkdirSync(workDir, { recursive: true });
 const journal = process.env.TQ_FIXTURE_JOURNAL;
 
 function journalWrite(event: string, extra: Record<string, unknown> = {}): void {

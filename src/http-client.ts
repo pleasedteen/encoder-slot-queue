@@ -50,9 +50,11 @@ function parseError(status: number, text: string): ApiError {
 
 export class ApiClient {
   private readonly base: string;
+  private readonly bearer: string | null;
 
-  constructor(base: string, private readonly timeoutMs = 5000) {
+  constructor(base: string, private readonly timeoutMs = 5000, bearerToken?: string) {
     this.base = base.replace(/\/$/, "");
+    this.bearer = bearerToken && bearerToken !== "" ? bearerToken : null;
   }
 
   private request<T>(method: string, pathname: string, body?: unknown): Promise<T> {
@@ -66,6 +68,7 @@ export class ApiClient {
           method,
           headers: {
             ...(payload ? { "content-type": "application/json", "content-length": String(payload.byteLength) } : {}),
+            ...(this.bearer ? { authorization: `Bearer ${this.bearer}` } : {}),
             connection: "keep-alive",
           },
           timeout: this.timeoutMs,
