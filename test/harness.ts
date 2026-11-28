@@ -88,6 +88,8 @@ export async function startServiceProcess(e2e: E2E): Promise<ChildProcess> {
 }
 
 export function spawnWorker(e2e: E2E, workerId: string, extraEnv: NodeJS.ProcessEnv = {}): ChildProcess {
+  const logPath = path.join(e2e.dir, `worker-${workerId}.log`);
+  const out = fs.openSync(logPath, "a");
   const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", "--import", "tsx", path.join(REPO_ROOT, "src", "worker.ts")], {
     env: {
       ...e2e.env,
@@ -95,12 +97,25 @@ export function spawnWorker(e2e: E2E, workerId: string, extraEnv: NodeJS.Process
       TQ_SERVICE_URL: e2e.url,
       ...extraEnv,
     },
-    stdio: "ignore",
+    stdio: ["ignore", out, out],
     cwd: REPO_ROOT,
     detached: false,
   });
+  workerLogPaths.set(child, logPath);
   e2e.children.push(child);
   return child;
+}
+
+const workerLogPaths = new WeakMap<ChildProcess, string>();
+
+export function workerLog(child: ChildProcess): string {
+  const p = workerLogPaths.get(child);
+  if (!p) return "";
+  try {
+    return fs.readFileSync(p, "utf8");
+  } catch {
+    return "";
+  }
 }
 
 export async function waitFor<T>(

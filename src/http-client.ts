@@ -122,12 +122,12 @@ export class ApiClient {
   }
   started(
     attemptId: string,
-    leaseToken: string,
+    guardToken: string,
     proc: ProcInfo,
     seat?: SeatInfo,
   ): Promise<{ ok: boolean }> {
     return this.request("POST", `/attempts/${encodeURIComponent(attemptId)}/started`, {
-      leaseToken,
+      guardToken,
       proc,
       ...(seat ? { seat } : {}),
     });
@@ -137,6 +137,11 @@ export class ApiClient {
   }
   lease(attemptId: string, leaseToken: string): Promise<LeaseStatus> {
     return this.request("POST", `/attempts/${encodeURIComponent(attemptId)}/lease`, { leaseToken });
+  }
+  guardLease(attemptId: string, guardToken: string): Promise<LeaseStatus & {
+    handoff?: { status: string } | null;
+  }> {
+    return this.request("POST", `/attempts/${encodeURIComponent(attemptId)}/guard-lease`, { guardToken });
   }
   complete(attemptId: string, leaseToken: string, result: unknown): Promise<Record<string, unknown>> {
     return this.request("POST", `/attempts/${encodeURIComponent(attemptId)}/complete`, {
@@ -152,5 +157,62 @@ export class ApiClient {
       leaseToken,
       reason,
     });
+  }
+
+  // Rolling-deploy surface.
+  drain(
+    workerId: string,
+    info: { capacity: number; inFlight: number; draining: boolean; handoffs: string[] },
+  ): Promise<{ ok: boolean }> {
+    return this.request("POST", "/workers/drain", { workerId, ...info });
+  }
+  leave(workerId: string): Promise<{ ok: boolean }> {
+    return this.request("POST", "/workers/leave", { workerId });
+  }
+  beginHandoff(
+    attemptId: string,
+    leaseToken: string,
+    workerId: string,
+  ): Promise<{ handoff: { attemptId: string; status: string; expiresAt: number } | null }> {
+    return this.request("POST", `/attempts/${encodeURIComponent(attemptId)}/handoff`, {
+      leaseToken,
+      workerId,
+    });
+  }
+  cancelHandoff(attemptId: string, leaseToken: string, workerId: string): Promise<{ ok: boolean }> {
+    return this.request("POST", `/attempts/${encodeURIComponent(attemptId)}/handoff/cancel`, {
+      leaseToken,
+      workerId,
+    });
+  }
+  pendingHandoffs(
+    workerId: string,
+  ): Promise<{ handoffs: { attemptId: string; taskId: string; status: string; expiresAt: number }[] }> {
+    return this.request("GET", `/handoffs?workerId=${encodeURIComponent(workerId)}`);
+  }
+  acceptHandoff(
+    attemptId: string,
+    workerId: string,
+  ): Promise<{
+    previousWorkerId: string;
+    task: Record<string, unknown>;
+    attempt: {
+      id: string;
+      attemptNo: number;
+      leaseToken: string;
+      leaseExpiresAt: number;
+      heartbeatMs: number;
+      seat: number | null;
+    };
+    guard: { pid: number | null; pgid: number | null; pidStart: string | null };
+    outcomePath: string;
+    handoffExpiresAt: number;
+  }> {
+    return this.request("POST", `/handoffs/${encodeURIComponent(attemptId)}/accept`, { workerId });
+  }
+  handoffStatus(
+    attemptId: string,
+  ): Promise<{ handoff: { attemptId: string; status: string; acceptedBy: string | null } | null }> {
+    return this.request("GET", `/handoffs/${encodeURIComponent(attemptId)}`);
   }
 }

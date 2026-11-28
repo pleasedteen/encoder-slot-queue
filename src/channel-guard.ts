@@ -24,7 +24,7 @@ interface GuardEnv {
   scope: string;
   capacity: number;
   attemptId: string;
-  leaseToken: string;
+  guardToken: string;
   jobDir: string;
   attemptNo: number;
   workerId: string;
@@ -49,7 +49,7 @@ function readEnv(): GuardEnv {
     scope: need("TQ_CHANNEL_SCOPE"),
     capacity: Number(need("TQ_CHANNELS")),
     attemptId: need("TQ_ATTEMPT_ID"),
-    leaseToken: need("TQ_LEASE_TOKEN"),
+    guardToken: need("TQ_GUARD_TOKEN"),
     jobDir: need("TQ_JOB_DIR"),
     attemptNo: Number(e.TQ_ATTEMPT_NO ?? "1"),
     workerId: need("TQ_WORKER_ID"),
@@ -101,12 +101,14 @@ async function main(): Promise<void> {
   // 1. Become reclaimable before touching a channel. If the lease is already
   //    invalid (worker died and the queue took the task back) we exit without
   //    ever consuming a slot. A service restart is not a lease failure: retry
-  //    until the service is reachable again or the lease is definitively gone.
+  //    until the service is reachable again or the attempt is definitively gone.
+  //    The guard credential is stable across a lease handoff, so this keeps
+  //    working while ownership moves from a draining worker to its successor.
   const register = async (): Promise<"ok" | "lease_invalid"> => {
     const deadline = Date.now() + 60_000;
     for (;;) {
       try {
-        await client.started(env.attemptId, env.leaseToken, self);
+        await client.started(env.attemptId, env.guardToken, self);
         return "ok";
       } catch (err) {
         if (err instanceof ApiError && (err.status === 404 || err.status === 409)) {
@@ -131,13 +133,15 @@ async function main(): Promise<void> {
   const leaseWatch = setInterval(() => {
     void (async () => {
       try {
-        const status = await client.lease(env.attemptId, env.leaseToken);
+        const status = await client.guardLease(env.attemptId, env.guardToken);
+        // `valid` here means "the attempt is still running". A handoff changes
+        // who owns the lease but never invalidates the guard, so we keep going.
         if (!status.valid) {
           aborted = true;
-          logTo(workDir, "guard.lease_lost", { status });
+          logTo(workDir, "guard.attempt_ended", { status });
         }
       } catch {
-        /* service unreachable: keep waiting; a restart may still find us valid */
+        /* service unreachable: keep waiting; a restart may still find us active */
       }
     })();
   }, 200);
@@ -171,7 +175,7 @@ async function main(): Promise<void> {
   const seatDeadline = Date.now() + 60_000;
   for (;;) {
     try {
-      await client.started(env.attemptId, env.leaseToken, self, {
+      await client.started(env.attemptId, env.guardToken, self, {
         seat: seatNo,
         scope: env.scope,
         pid: process.pid,
@@ -216,7 +220,7 @@ async function main(): Promise<void> {
     TQ_WORK_DIR: workDir,
     TQ_FIXTURE_JOURNAL: env.fixtureJournal,
   };
-  delete fixtureEnv.TQ_LEASE_TOKEN;
+  delete fixtureEnv.TQ_GUARD_TOKEN;
 
   const fixture = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", "--import", "tsx", env.fixtureSrc], {
     env: fixtureEnv,
@@ -264,7 +268,6 @@ async function main(): Promise<void> {
     }
   }, 100);
   abortWatch.unref();
-  void client;
 
   const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
     fixture.once("exit", (code, signal) => resolve({ code, signal }));

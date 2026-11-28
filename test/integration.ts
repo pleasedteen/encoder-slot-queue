@@ -19,6 +19,7 @@ import {
   readJournal,
   occupiedSeats,
   killTree,
+  workerLog,
   type E2E,
 } from "./harness.js";
 import type { AttemptRecord, TaskRecord } from "../src/types.js";
@@ -529,6 +530,347 @@ async function scenarioQueuedOrderAndValidation(): Promise<void> {
   e2e = null;
 }
 
+async function scenarioManualHandoffCredentials(): Promise<void> {
+  section("Scenario J — manual handoff: old credential is revoked, result confirmed once");
+  const env = (e2e = await setup({ channels: 1, leaseTtlMs: 2500 }));
+
+  const task = await submit(env, { source: "manual-handoff.mp4", clipId: "manual-handoff" });
+  const c1 = (await env.client.claim("w-manual")) as {
+    claim: { attempt: { id: string; leaseToken: string; attemptNo: number } } | null;
+  };
+  const a1 = c1.claim!.attempt;
+
+  // The original owner offers a handoff with its own (known) token.
+  const begun = await env.client.beginHandoff(a1.id, a1.leaseToken, "w-manual");
+  checkEqual("the handoff is pending", begun.handoff?.status, "pending");
+
+  // A successor adopts it. The attempt identity and number are preserved.
+  const adopted = await env.client.acceptHandoff(a1.id, "w-successor");
+  checkEqual("the successor adopts the same attempt", adopted.attempt.id, a1.id);
+  checkEqual("the attempt number is unchanged", adopted.attempt.attemptNo, a1.attemptNo);
+  check("the successor gets a fresh lease token", adopted.attempt.leaseToken !== a1.leaseToken);
+
+  const successorToken = adopted.attempt.leaseToken;
+
+  // The old credential is now dead for renewal...
+  const oldHeartbeat = await fetch(`${env.url}/attempts/${a1.id}/heartbeat`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ leaseToken: a1.leaseToken }),
+  });
+  checkEqual("the old credential cannot renew after the handoff", oldHeartbeat.status, 409);
+
+  // ...and for reporting. The attempt is still current (unchanged), so the only
+  // reason the old owner is rejected is the revoked token.
+  const oldComplete = await fetch(`${env.url}/attempts/${a1.id}/complete`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ leaseToken: a1.leaseToken, result: fakeResult() }),
+  });
+  const oldCompleteBody = (await oldComplete.json()) as { error?: { code?: string } };
+  check(
+    "the old credential cannot complete after the handoff",
+    oldComplete.status === 409 && oldCompleteBody.error?.code === "lease_invalid",
+    `status=${oldComplete.status} code=${oldCompleteBody.error?.code}`,
+  );
+
+  // The successor confirms the original attempt's result exactly once.
+  const done = (await env.client.complete(a1.id, successorToken, fakeResult({ checksum: "e".repeat(64) }))) as unknown as TaskRecord;
+  checkEqual("the successor confirms the task", done.state, "succeeded");
+  checkEqual("the result is attributed to the original attempt", done.result?.attemptId, a1.id);
+  checkEqual("the task still used one attempt", done.attempts, 1);
+
+  const replay = await fetch(`${env.url}/attempts/${a1.id}/complete`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ leaseToken: successorToken, result: fakeResult() }),
+  });
+  checkEqual("the result cannot be confirmed twice", replay.status, 409);
+  const finalTask = await getTask(env, task.id);
+  checkEqual("the confirmed result is stable", finalTask.result?.checksum, "e".repeat(64));
+
+  // Even the successor's handoff replay is idempotent and does not mint a new attempt.
+  const acceptedAgain = await env.client.acceptHandoff(a1.id, "w-successor");
+  checkEqual("a repeated accept reuses the same token", acceptedAgain.attempt.leaseToken, successorToken);
+  checkEqual("no new attempt row appears", (await getJson<{ attempts: AttemptRecord[] }>(env, `/tasks/${task.id}/attempts`)).attempts.length, 1);
+
+  await killTree(e2e);
+  e2e = null;
+}
+
+async function scenarioRollingHandoff(): Promise<void> {
+  section("Scenario H — rolling drain: handoff keeps the original transcode alive");
+  const env = (e2e = await setup({ channels: 1, leaseTtlMs: 1200 }));
+
+  // A long encode occupies the single channel. We drain its worker and start a
+  // successor while the encode is still running; the successor must adopt the
+  // very same attempt (same id, number and seat) and confirm the same result.
+  const task = await submit(env, {
+    source: "rolling.mp4",
+    clipId: "rolling",
+    simulation: { mode: "normal", durationMs: 2200 },
+  });
+
+  const oldWorker = spawnWorker(env, "w-old", { TQ_DRAIN_TIMEOUT_MS: "8000" });
+  await waitFor(
+    async () => (await getTask(env, task.id)).state === "running" && (await occupiedSeats(env)) === 1,
+    10000,
+    "task never started on the old worker",
+  );
+  const before = await getJson<{ attempts: AttemptRecord[] }>(env, `/tasks/${task.id}/attempts`);
+  const originalAttempt = before.attempts[0]!;
+  check("the attempt holds a seat before the drain", originalAttempt.seat !== null);
+  check("the attempt counts one unit of budget", (await getTask(env, task.id)).attempts === 1);
+  const originalGuardPid = originalAttempt.pid ?? 0;
+  check("the guard process is running before the drain", isAlive(originalGuardPid), `pid=${originalGuardPid}`);
+
+  // Start the successor first so it can adopt as soon as the old worker offers.
+  const newWorker = spawnWorker(env, "w-new", { TQ_DRAIN_TIMEOUT_MS: "3000" });
+  await new Promise((r) => setTimeout(r, 200));
+
+  // Drain (SIGTERM) the old worker. It stops claiming, offers its in-flight
+  // attempt, and should exit as soon as the successor accepts.
+  oldWorker.kill("SIGTERM");
+
+  await waitFor(
+    async () => workerLog(oldWorker).includes("\"msg\":\"worker.stopped\"") && !isAlive(oldWorker.pid!),
+    15000,
+    "old worker did not drain and exit",
+  );
+  check("old worker exited after handing off", !isAlive(oldWorker.pid ?? 0));
+
+  const log = workerLog(oldWorker);
+  check("old worker logged a confirmed handoff", /handoff\.accepted/.test(log), log.slice(-2000));
+  // The transcode process must never have been restarted: the guard and seat
+  // identity are preserved, and the fixture was never killed/restarted.
+  check(
+    "the original guard process survived the handoff",
+    isAlive(originalGuardPid),
+    `pid=${originalGuardPid} alive=${isAlive(originalGuardPid)}`,
+  );
+  check(
+    "the successor adopted the same attempt",
+    /attempt\.adopted/.test(workerLog(newWorker)),
+    workerLog(newWorker).slice(-2000),
+  );
+
+  const afterAdopt = await getJson<{ attempts: AttemptRecord[] }>(env, `/tasks/${task.id}/attempts`);
+  checkEqual("still exactly one attempt row", afterAdopt.attempts.length, 1);
+  checkEqual("the attempt id is unchanged", afterAdopt.attempts[0]?.id, originalAttempt.id);
+  checkEqual("the attempt number is unchanged", afterAdopt.attempts[0]?.attemptNo, originalAttempt.attemptNo);
+  checkEqual("the seat is unchanged", afterAdopt.attempts[0]?.seat, originalAttempt.seat);
+  checkEqual(
+    "the lease owner moved to the successor",
+    afterAdopt.attempts[0]?.leaseOwner,
+    "w-new",
+  );
+
+  // The old worker's own credential was revoked by the transfer. Scenario J
+  // proves this with the real token; here we prove the attempt itself is fine.
+  const finished = await waitForTerminal(env, task.id, 20000);
+  check("the task succeeds", finished.state === "succeeded", `state=${finished.state}`);
+  checkEqual("the task still used exactly one attempt (no extra budget)", finished.attempts, 1);
+  checkEqual(
+    "the winner is still the original attempt",
+    finished.result?.attemptId,
+    originalAttempt.id,
+  );
+
+  // A late completion from the retired worker must be rejected and must not
+  // overwrite the confirmed result. (Its token was revoked on acceptance.)
+  const late = await fetch(`${env.url}/attempts/${originalAttempt.id}/complete`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ leaseToken: "retired-worker-token", result: fakeResult() }),
+  });
+  checkEqual("a late report on the finished attempt is rejected", late.status, 409);
+  const confirmedAgain = await getTask(env, task.id);
+  checkEqual(
+    "the result is confirmed exactly once",
+    confirmedAgain.result?.checksum,
+    finished.result?.checksum,
+  );
+
+  // The channel was released and the successor is still healthy.
+  checkEqual("the channel is released after completion", await occupiedSeats(env), 0);
+
+  await killTree(e2e);
+  e2e = null;
+}
+
+async function scenarioHandoffAcrossRestart(): Promise<void> {
+  section("Scenario I — service killed mid-handoff: original lease continues the handoff");
+  const env = (e2e = await setup({ channels: 1, leaseTtlMs: 4000 }));
+
+  const task = await submit(env, {
+    source: "restart-handoff.mp4",
+    clipId: "restart-handoff",
+    simulation: { mode: "normal", durationMs: 4000 },
+  });
+
+  // A single worker owns the attempt and starts an encode.
+  const owner = spawnWorker(env, "w-owner", { TQ_DRAIN_TIMEOUT_MS: "15000" });
+  await waitFor(
+    async () => (await getTask(env, task.id)).state === "running" && (await occupiedSeats(env)) === 1,
+    10000,
+    "task never started",
+  );
+  const attemptsBefore = await getJson<{ attempts: AttemptRecord[] }>(env, `/tasks/${task.id}/attempts`);
+  const originalAttempt = attemptsBefore.attempts[0]!;
+  const guardPid = originalAttempt.pid ?? 0;
+
+  // Drain the owner *before* any successor exists, so it records a pending
+  // handoff but nobody can accept yet. The service is then hard-killed with the
+  // handoff in flight and the original lease still live.
+  owner.kill("SIGTERM");
+  await waitFor(
+    async () => {
+      const res = await fetch(`${env.url}/handoffs/${originalAttempt.id}`).catch(() => null);
+      if (!res?.ok) return false;
+      const body = (await res.json()) as { handoff: { status: string } | null };
+      return body.handoff?.status === "pending";
+    },
+    10000,
+    "handoff never became pending before the service was killed",
+  );
+
+  await restartService(env);
+
+  // The pending handoff and the still-valid lease are durable across the crash.
+  const afterRestart = await getJson<{ handoff: { status: string } | null }>(
+    env,
+    `/handoffs/${originalAttempt.id}`,
+  );
+  check(
+    "the pending handoff survived the service restart",
+    afterRestart.handoff?.status === "pending",
+    JSON.stringify(afterRestart.handoff),
+  );
+  checkEqual("the original lease is still valid after the restart", (await getTask(env, task.id)).state, "running");
+  check("the original guard is still running after the restart", isAlive(guardPid), `pid=${guardPid}`);
+
+  // A successor started after the restart adopts the same attempt and finishes
+  // the original execution's result.
+  spawnWorker(env, "w-successor", { TQ_DRAIN_TIMEOUT_MS: "12000" });
+  const finished = await waitForTerminal(env, task.id, 30000);
+  check("the task finishes after the mid-handoff restart", finished.state === "succeeded", `state=${finished.state}`);
+  checkEqual("no extra attempt was consumed", finished.attempts, 1);
+  checkEqual("the winner is the original attempt", finished.result?.attemptId, originalAttempt.id);
+
+  const attemptsAfter = await getJson<{ attempts: AttemptRecord[] }>(env, `/tasks/${task.id}/attempts`);
+  checkEqual("still one attempt row", attemptsAfter.attempts.length, 1);
+  checkEqual("that attempt is completed", attemptsAfter.attempts[0]?.status, "completed");
+  checkEqual("the seat was preserved across the handoff", attemptsAfter.attempts[0]?.seat, originalAttempt.seat);
+  checkEqual("the attempt id is unchanged", attemptsAfter.attempts[0]?.id, originalAttempt.id);
+  checkEqual("the lease owner is the successor", attemptsAfter.attempts[0]?.leaseOwner, "w-successor");
+
+  const lookup = await getTask(env, task.id);
+  check("the result is queryable through the original task", lookup.state === "succeeded" && lookup.result !== null);
+  const hstat = await getJson<{ handoffs: { accepted: number } }>(env, "/stats");
+  check("the handoff was eventually accepted", hstat.handoffs.accepted >= 1, JSON.stringify(hstat.handoffs));
+
+  await killTree(e2e);
+  e2e = null;
+}
+
+
+async function scenarioHandoffNoSuccessor(): Promise<void> {
+  section("Scenario K — drain with no successor: lease expiry reclaims and takes over as usual");
+  const env = (e2e = await setup({ channels: 1, leaseTtlMs: 700 }));
+
+  // A long encode is running when its worker is drained. There is no successor
+  // to adopt it, so the handoff window lapses, the attempt's lease is reclaimed
+  // on expiry, and a later worker takes the task over as a fresh attempt. The
+  // encode is deliberately longer than the drain window so it cannot finish and
+  // be flushed; this exercises the fallback, not the finished-work path.
+  const task = await submit(env, {
+    source: "no-successor.mp4",
+    clipId: "no-successor",
+    simulation: { mode: "normal", durationMs: 5000 },
+  });
+  const owner = spawnWorker(env, "w-solo", { TQ_DRAIN_TIMEOUT_MS: "1500" });
+  await waitFor(
+    async () => (await getTask(env, task.id)).state === "running" && (await occupiedSeats(env)) === 1,
+    10000,
+    "task never started",
+  );
+  const firstAttempt = (await getJson<{ attempts: AttemptRecord[] }>(env, `/tasks/${task.id}/attempts`)).attempts[0]!;
+  const firstGuard = firstAttempt.pid ?? 0;
+
+  owner.kill("SIGTERM");
+  await waitFor(
+    async () => /worker\.stopped/.test(workerLog(owner)) && !isAlive(owner.pid ?? 0),
+    10000,
+    "draining worker did not give up and exit",
+  );
+  check("draining worker exited without a successor", !isAlive(owner.pid ?? 0));
+  check(
+    "no handoff was accepted",
+    (await getJson<{ handoffs: { accepted: number } }>(env, "/stats")).handoffs.accepted === 0,
+  );
+  check("the abandoned guard was torn down", !isAlive(firstGuard), `pid=${firstGuard}`);
+
+  // The lease lapses and the task is requeued; a fresh worker takes over.
+  await waitFor(async () => (await getTask(env, task.id)).state === "queued", 10000, "task was not requeued");
+  spawnWorker(env, "w-late");
+  const done = await waitForTerminal(env, task.id, 20000);
+  check("the task is taken over and succeeds", done.state === "succeeded", `state=${done.state}`);
+  check("the takeover consumed a fresh attempt", done.attempts === 2, `attempts=${done.attempts}`);
+
+  const attempts = await getJson<{ attempts: AttemptRecord[] }>(env, `/tasks/${task.id}/attempts`);
+  checkEqual("the first attempt is closed as abandoned", attempts.attempts[0]?.status, "abandoned");
+  checkEqual("the second attempt completed", attempts.attempts[1]?.status, "completed");
+  check("the winner is the second attempt", done.result?.attemptId === attempts.attempts[1]?.id);
+  const hstat = await getJson<{ handoffs: { accepted: number; expired: number; cancelled: number } }>(env, "/stats");
+  check(
+    "the unclaimed handoff was withdrawn rather than adopted",
+    hstat.handoffs.accepted === 0 && hstat.handoffs.cancelled + hstat.handoffs.expired >= 1,
+    JSON.stringify(hstat.handoffs),
+  );
+
+  await killTree(e2e);
+  e2e = null;
+}
+
+async function scenarioHandoffFinishedWorkNotLost(): Promise<void> {
+  section("Scenario L — unconfirmed handoff never discards an already-finished result");
+  const env = (e2e = await setup({ channels: 1, leaseTtlMs: 5000 }));
+
+  // The encode finishes *during* the handoff window, while there is no successor
+  // to accept. The result already exists on disk, so when the handoff lapses the
+  // old worker — still holding a live lease — must confirm it instead of
+  // discarding it with the channel.
+  const task = await submit(env, {
+    source: "finished-late.mp4",
+    clipId: "finished-late",
+    simulation: { mode: "normal", durationMs: 900 },
+  });
+  const owner = spawnWorker(env, "w-finisher", { TQ_DRAIN_TIMEOUT_MS: "2500" });
+  await waitFor(
+    async () => (await getTask(env, task.id)).state === "running" && (await occupiedSeats(env)) === 1,
+    10000,
+    "task never started",
+  );
+  const firstAttempt = (await getJson<{ attempts: AttemptRecord[] }>(env, `/tasks/${task.id}/attempts`)).attempts[0]!;
+
+  // Drain with no successor. The encode completes mid-window; the result must
+  // be confirmed exactly once by the same attempt, never lost.
+  owner.kill("SIGTERM");
+  const done = await waitForTerminal(env, task.id, 20000);
+  check("the finished result is not lost", done.state === "succeeded", `state=${done.state} error=${done.error ?? ""}`);
+  checkEqual("the finished work stayed on the original attempt", done.attempts, 1);
+  checkEqual("the winner is the original attempt", done.result?.attemptId, firstAttempt.id);
+
+  const attempts = await getJson<{ attempts: AttemptRecord[] }>(env, `/tasks/${task.id}/attempts`);
+  checkEqual("there is exactly one attempt row", attempts.attempts.length, 1);
+  checkEqual("that attempt is completed, not abandoned", attempts.attempts[0]?.status, "completed");
+  const hstat = await getJson<{ handoffs: { accepted: number } }>(env, "/stats");
+  checkEqual("no handoff was accepted", hstat.handoffs.accepted, 0);
+
+  await killTree(e2e);
+  e2e = null;
+}
+
 function scenarioProcessIdentity(): void {
   section("Scenario G — process identity guard (PID reuse) and channel-ledger observation");
   const self = readProcStat(process.pid);
@@ -554,6 +896,11 @@ async function main(): Promise<void> {
     ["concurrent claims", scenarioConcurrentClaims],
     ["restart reclaim", scenarioRestartReclaimsExpired],
     ["queue order/validation", scenarioQueuedOrderAndValidation],
+    ["rolling handoff", scenarioRollingHandoff],
+    ["manual handoff credentials", scenarioManualHandoffCredentials],
+    ["handoff across restart", scenarioHandoffAcrossRestart],
+    ["handoff no successor", scenarioHandoffNoSuccessor],
+    ["handoff finished-work", scenarioHandoffFinishedWorkNotLost],
   ];
   for (const [name, fn] of scenarios) {
     try {

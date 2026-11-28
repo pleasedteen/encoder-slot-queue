@@ -9,6 +9,7 @@ import { signalGroupIfMatches, sleep } from "./process.js";
 import type {
   ApiErrorBody,
   ClaimedTask,
+  HandoffClaim,
   StatsResponse,
   TaskInput,
   TaskRecord,
@@ -191,6 +192,14 @@ export async function startService(
 
   const reapOnce = (): void => {
     const now = Date.now();
+    // Expire unclaimed handoffs first: a source worker polling its handoff sees
+    // the closure and resumes normal ownership; nothing about the attempt moves.
+    try {
+      const expiredHandoffs = store.expireHandoffs(now);
+      if (expiredHandoffs.length > 0) log("handoff.expired", expiredHandoffs);
+    } catch (err) {
+      log("handoff.expire_error", { error: (err as Error).message });
+    }
     const reaped = store.reapExpired(now, killAttemptProcess);
     if (reaped.length > 0) {
       reclaimed += reaped.filter((r) => r.taskRequeued).length;
@@ -226,6 +235,8 @@ export async function startService(
       },
       queue: store.queueStats(),
       attempts: store.attemptStats(),
+      handoffs: store.handoffStats(),
+      workers: store.liveWorkers(Math.max(config.leaseTtlMs * 3, 5_000)),
       peakConcurrencyTracked: peakInFlight,
       takeoverCount: reclaimed,
       uptimeMs: Date.now() - startedAt,
@@ -338,6 +349,7 @@ export async function startService(
                 leaseExpiresAt: claimed.attempt.leaseExpiresAt,
                 heartbeatMs: config.heartbeatMs,
               },
+              guardToken: claimed.guardToken,
             };
             json(res, 200, { claim: payload, reason: null });
             return;
@@ -349,28 +361,42 @@ export async function startService(
           const action = segments[2];
           if (segments.length === 3 && method === "POST") {
             const body = (await readJson(req)) as Record<string, unknown>;
-            const leaseToken = str(body.leaseToken, "leaseToken", { max: 200 })!;
-            if (action === "heartbeat") {
-              const expires = store.heartbeat(attemptId, leaseToken);
-              json(res, 200, { ok: true, leaseExpiresAt: expires });
-              return;
-            }
             if (action === "started") {
+              // Guard-authenticated: the channel guard keeps its credential
+              // across a handoff, so this uses guardToken rather than the lease.
+              const guardToken = str(body.guardToken, "guardToken", { max: 200 })!;
               const info = body.proc as Record<string, unknown> | undefined;
               if (!info) throw new HttpError(400, "invalid_request", "proc is required");
               const pid = num(info.pid, "proc.pid", { min: 1 })!;
               const pgid = num(info.pgid, "proc.pgid", { min: 1 })!;
               const pidStart = str(info.pidStart, "proc.pidStart", { max: 64 })!;
-              store.registerProc(attemptId, leaseToken, { pid, pgid, pidStart });
+              store.registerProc(attemptId, guardToken, { pid, pgid, pidStart });
               const seatInfo = body.seat as Record<string, unknown> | undefined;
               if (seatInfo) {
                 const seat = num(seatInfo.seat, "seat.seat", { min: 0, max: 63 })!;
                 const scope = str(seatInfo.scope, "seat.scope", { max: 64 })!;
                 const seatPid = num(seatInfo.pid, "seat.pid", { min: 1 })!;
                 const seatPidStart = str(seatInfo.pidStart, "seat.pidStart", { max: 64 })!;
-                store.registerSeat(attemptId, leaseToken, { seat, scope, pid: seatPid, pidStart: seatPidStart });
+                store.registerSeat(attemptId, guardToken, { seat, scope, pid: seatPid, pidStart: seatPidStart });
               }
               json(res, 200, { ok: true });
+              return;
+            }
+            if (action === "guard-lease") {
+              const guardToken = str(body.guardToken, "guardToken", { max: 200 })!;
+              const status = store.guardStatus(attemptId, guardToken);
+              json(res, 200, {
+                valid: status.active,
+                status: status.status,
+                leaseExpiresAt: status.leaseExpiresAt,
+                handoff: status.handoff ? { status: status.handoff.status } : null,
+              });
+              return;
+            }
+            const leaseToken = str(body.leaseToken, "leaseToken", { max: 200 })!;
+            if (action === "heartbeat") {
+              const expires = store.heartbeat(attemptId, leaseToken);
+              json(res, 200, { ok: true, leaseExpiresAt: expires });
               return;
             }
             if (action === "complete") {
@@ -404,7 +430,112 @@ export async function startService(
               json(res, 200, store.leaseStatus(attemptId, leaseToken));
               return;
             }
+            if (action === "handoff") {
+              const workerId = str(body.workerId, "workerId", { max: 200 })!;
+              const handoff = store.beginHandoff(attemptId, leaseToken, workerId);
+              // Tell the source worker whether it is now free to exit. If the
+              // handoff is already accepted, the old lease is dead and it must stop.
+              json(res, 200, { ok: true, handoff });
+              return;
+            }
           }
+
+          // Handoff cancel: POST /attempts/:id/handoff/cancel.
+          if (segments.length === 4 && segments[2] === "handoff" && segments[3] === "cancel" && method === "POST") {
+            const body = (await readJson(req)) as Record<string, unknown>;
+            const leaseToken = str(body.leaseToken, "leaseToken", { max: 200 })!;
+            const workerId = str(body.workerId, "workerId", { max: 200 })!;
+            const handoff = store.cancelHandoff(attemptId, leaseToken, workerId);
+            json(res, 200, { ok: true, handoff });
+            return;
+          }
+        }
+
+        // Pending handoffs a candidate successor may adopt. `workerId` is the
+        // asking worker; the answer never contains lease tokens.
+        if (segments[0] === "handoffs" && segments.length === 1 && method === "GET") {
+          const workerId = str(url.searchParams.get("workerId"), "workerId", { max: 200 })!;
+          const pending = store.listPendingHandoffs().filter((h) => h.fromWorkerId !== workerId);
+          json(res, 200, {
+            handoffs: pending.map((h) => ({
+              attemptId: h.attemptId,
+              taskId: h.taskId,
+              status: h.status,
+              expiresAt: h.expiresAt,
+            })),
+          });
+          return;
+        }
+
+        // Handoff status by attempt. Deliberately unauthenticated: it exposes
+        // only the lifecycle state (which the source worker needs after its own
+        // lease was revoked by the transfer), never a credential.
+        if (segments[0] === "handoffs" && segments.length === 2 && method === "GET") {
+          const attemptId = segments[1]!;
+          const handoff = store.getHandoff(attemptId);
+          json(res, 200, {
+            handoff: handoff
+              ? {
+                  attemptId: handoff.attemptId,
+                  taskId: handoff.taskId,
+                  status: handoff.status,
+                  expiresAt: handoff.expiresAt,
+                  acceptedBy: handoff.acceptedBy,
+                }
+              : null,
+          });
+          return;
+        }
+
+        // Successor adopts a handoff. Idempotent for the same worker so a retry
+        // after a lost response (or a service restart) resumes the same attempt
+        // with the same derived lease token.
+        if (segments[0] === "handoffs" && segments.length === 3 && segments[2] === "accept" && method === "POST") {
+          const attemptId = segments[1]!;
+          const body = (await readJson(req)) as Record<string, unknown>;
+          const workerId = str(body.workerId, "workerId", { max: 200 })!;
+          const accepted = store.acceptHandoff(attemptId, workerId);
+          const attempt = accepted.attempt;
+          const handoffClaim: HandoffClaim = {
+            task: accepted.task,
+            attempt: {
+              id: attempt.id,
+              attemptNo: attempt.attemptNo,
+              leaseToken: accepted.leaseToken,
+              leaseExpiresAt: attempt.leaseExpiresAt,
+              heartbeatMs: config.heartbeatMs,
+              seat: attempt.seat,
+            },
+            previousWorkerId: accepted.handoff.fromWorkerId,
+            guard: { pid: attempt.pid, pgid: attempt.pgid, pidStart: attempt.pidStart },
+            outcomePath: path.join(config.jobDir, attempt.id, "outcome.json"),
+            handoffExpiresAt: accepted.handoff.expiresAt,
+          };
+          json(res, 200, handoffClaim);
+          return;
+        }
+
+        // Worker presence + drain signalling. A draining worker stops claiming
+        // new tasks; the service routes pending handoffs only to non-draining
+        // workers with spare capacity.
+        if (segments[0] === "workers" && segments.length === 2 && method === "POST") {
+          const body = (await readJson(req)) as Record<string, unknown>;
+          const workerId = str(body.workerId, "workerId", { max: 200 })!;
+          if (segments[1] === "drain") {
+            store.workerHeartbeat(workerId, {
+              capacity: num(body.capacity, "capacity", { min: 1, max: 64 })!,
+              inFlight: num(body.inFlight, "inFlight", { min: 0, max: 64 })!,
+              draining: body.draining === true,
+            });
+            json(res, 200, { ok: true });
+            return;
+          }
+          if (segments[1] === "leave") {
+            store.workerLeave(workerId);
+            json(res, 200, { ok: true });
+            return;
+          }
+          throw new HttpError(404, "not_found", `no route for ${method} ${url.pathname}`);
         }
 
         throw new HttpError(404, "not_found", `no route for ${method} ${url.pathname}`);

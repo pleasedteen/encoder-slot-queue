@@ -61,7 +61,10 @@ export interface AttemptRecord {
   id: string;
   taskId: string;
   attemptNo: number;
+  /** The worker that originally claimed the attempt. Kept across handoffs. */
   workerId: string;
+  /** The worker currently allowed to renew and report (changes on handoff). */
+  leaseOwner: string | null;
   status: AttemptStatus;
   leaseExpiresAt: number;
   seat: number | null;
@@ -80,7 +83,7 @@ export interface AttemptRecord {
   createdAt: number;
 }
 
-/** The task payload handed to a worker on claim. Never includes the lease token. */
+/** The task payload handed to a worker on claim. The lease token is not embedded in the task. */
 export interface ClaimedTask {
   task: TaskRecord;
   attempt: {
@@ -90,6 +93,60 @@ export interface ClaimedTask {
     leaseExpiresAt: number;
     heartbeatMs: number;
   };
+  /** Stable credential for the channel guard; survives a lease handoff. */
+  guardToken: string;
+}
+
+export type HandoffStatus = "pending" | "accepted" | "cancelled" | "expired";
+
+export interface HandoffRecord {
+  attemptId: string;
+  taskId: string;
+  fromWorkerId: string;
+  targetWorkerId: string | null;
+  status: HandoffStatus;
+  createdAt: number;
+  expiresAt: number;
+  acceptedAt: number | null;
+  acceptedBy: string | null;
+}
+
+/**
+ * What a successor worker receives when it adopts a pending handoff. The
+ * attempt identity (id, number, seat) and the original guard/fixture process
+ * are unchanged; only the lease credential moves to the successor.
+ */
+export interface HandoffClaim {
+  task: TaskRecord;
+  attempt: {
+    id: string;
+    attemptNo: number;
+    leaseToken: string;
+    leaseExpiresAt: number;
+    heartbeatMs: number;
+    seat: number | null;
+  };
+  previousWorkerId: string;
+  /** The guard process group that still owns the channel seat. */
+  guard: { pid: number | null; pgid: number | null; pidStart: string | null };
+  /** File the successor watches for the original execution's outcome. */
+  outcomePath: string;
+  handoffExpiresAt: number;
+}
+
+export interface WorkerPresenceRecord {
+  workerId: string;
+  capacity: number;
+  inFlight: number;
+  draining: boolean;
+  lastSeenAt: number;
+}
+
+export interface HandoffStats {
+  pending: number;
+  accepted: number;
+  cancelled: number;
+  expired: number;
 }
 
 export interface ChannelStats {
@@ -118,6 +175,8 @@ export interface StatsResponse {
   channels: ChannelStats;
   queue: QueueStats;
   attempts: AttemptStats;
+  handoffs: HandoffStats;
+  workers: WorkerPresenceRecord[];
   peakConcurrencyTracked: number;
   takeoverCount: number;
   uptimeMs: number;

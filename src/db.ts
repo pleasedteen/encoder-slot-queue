@@ -1,10 +1,13 @@
 import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type {
   AttemptRecord,
   AttemptStatus,
+  HandoffRecord,
+  HandoffStatus,
+  WorkerPresenceRecord,
   QueueStats,
   SimulationSpec,
   TaskInput,
@@ -12,9 +15,10 @@ import type {
   TaskState,
   TranscodeResult,
   AttemptStats,
+  HandoffStats,
 } from "./types.js";
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 const TASK_STATES: TaskState[] = ["queued", "running", "succeeded", "failed", "cancelled"];
 const ATTEMPT_STATUSES: AttemptStatus[] = [
@@ -24,6 +28,7 @@ const ATTEMPT_STATUSES: AttemptStatus[] = [
   "failed",
   "abandoned",
 ];
+const HANDOFF_STATUSES: HandoffStatus[] = ["pending", "accepted", "cancelled", "expired"];
 
 function asString(v: SQLOutputValue | undefined): string | null {
   return typeof v === "string" ? v : null;
@@ -52,7 +57,8 @@ export class StoreError extends Error {
       | "attempt_not_current"
       | "invalid_state"
       | "conflict"
-      | "max_attempts",
+      | "max_attempts"
+      | "no_successor",
     message: string,
     readonly httpStatus = 409,
   ) {
@@ -65,6 +71,8 @@ export interface Claimed {
   task: TaskRecord;
   attempt: AttemptRecord;
   leaseToken: string;
+  /** Stable credential for the channel guard; survives lease handoffs. */
+  guardToken: string;
 }
 
 export interface StoreOptions {
@@ -97,6 +105,7 @@ interface AttemptRow {
   taskId: string;
   attemptNo: number;
   workerId: string;
+  leaseOwner: string | null;
   leaseExpiresAt: number;
   status: AttemptStatus;
   seat: number | null;
@@ -114,6 +123,19 @@ interface AttemptRow {
   createdAt: number;
 }
 
+interface HandoffRow {
+  attempt_id: string;
+  task_id: string;
+  from_worker_id: string;
+  target_worker_id: string | null;
+  accepted_by: string | null;
+  claim_nonce: string | null;
+  status: HandoffStatus;
+  created_at: number;
+  expires_at: number;
+  accepted_at: number | null;
+}
+
 const TASK_COLUMNS = `
   id, clip_id AS clipId, source, profile, simulation, state, attempts,
   attempt_seq AS attemptSeq, max_attempts AS maxAttempts,
@@ -123,10 +145,29 @@ const TASK_COLUMNS = `
 
 const ATTEMPT_COLUMNS = `
   id, task_id AS taskId, attempt_no AS attemptNo, worker_id AS workerId,
-  lease_expires_at AS leaseExpiresAt, status, seat, seat_scope AS seatScope,
+  lease_owner AS leaseOwner, lease_expires_at AS leaseExpiresAt,
+  status, seat, seat_scope AS seatScope,
   pid, pgid, pid_start AS pidStart, seat_pid AS seatPid,
   seat_pid_start AS seatPidStart, started_at AS startedAt, ended_at AS endedAt,
   heartbeat_at AS heartbeatAt, result, error, created_at AS createdAt`;
+
+const HANDOFF_COLUMNS = `
+  attempt_id, task_id, from_worker_id, target_worker_id, accepted_by, claim_nonce,
+  status, created_at, expires_at, accepted_at`;
+
+function toHandoffRecord(row: HandoffRow): HandoffRecord {
+  return {
+    attemptId: row.attempt_id,
+    taskId: row.task_id,
+    fromWorkerId: row.from_worker_id,
+    targetWorkerId: row.target_worker_id,
+    status: row.status,
+    createdAt: row.created_at,
+    expiresAt: row.expires_at,
+    acceptedAt: row.accepted_at,
+    acceptedBy: row.accepted_by,
+  };
+}
 
 function toTaskRecord(row: TaskRow): TaskRecord {
   return {
@@ -157,6 +198,7 @@ function toAttemptRecord(row: AttemptRow): AttemptRecord {
     taskId: row.taskId,
     attemptNo: row.attemptNo,
     workerId: row.workerId,
+    leaseOwner: row.leaseOwner,
     status: row.status,
     leaseExpiresAt: row.leaseExpiresAt,
     seat: row.seat,
@@ -187,6 +229,12 @@ export interface ReapedAttempt {
 export class Store {
   readonly db: DatabaseSync;
   private readonly options: StoreOptions;
+  /**
+   * Per-database secret used to derive deterministic handoff lease tokens.
+   * Persisted in `meta` so a restarted service can replay the same token for an
+   * idempotent accept, and destroyed only by deleting the database.
+   */
+  private readonly secret: string;
 
   constructor(dbPath: string, options: StoreOptions) {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -200,6 +248,12 @@ export class Store {
       PRAGMA wal_autocheckpoint = 256;
     `);
     this.migrate();
+    let secret = this.metaGet("handoff_secret");
+    if (!secret) {
+      secret = randomBytes(32).toString("hex");
+      this.metaSet("handoff_secret", secret);
+    }
+    this.secret = secret;
   }
 
   close(): void {
@@ -236,6 +290,12 @@ export class Store {
         `);
         this.db.exec("PRAGMA user_version = 2");
       });
+      this.migrateV2ToV3();
+      return;
+    }
+
+    if (version === 2) {
+      this.migrateV2ToV3();
       return;
     }
 
@@ -268,6 +328,8 @@ export class Store {
         attempt_no INTEGER NOT NULL,
         worker_id TEXT NOT NULL,
         lease_token_hash TEXT NOT NULL,
+        guard_token_hash TEXT NOT NULL,
+        lease_owner TEXT NOT NULL,
         lease_expires_at INTEGER NOT NULL,
         status TEXT NOT NULL CHECK (status IN (${ATTEMPT_STATUSES.map((s) => `'${s}'`).join(",")})),
         seat INTEGER,
@@ -290,6 +352,28 @@ export class Store {
       CREATE INDEX IF NOT EXISTS idx_attempts_task ON attempts(task_id);
       CREATE INDEX IF NOT EXISTS idx_attempts_lease ON attempts(status, lease_expires_at);
 
+      CREATE TABLE IF NOT EXISTS handoffs (
+        attempt_id TEXT PRIMARY KEY REFERENCES attempts(id) ON DELETE CASCADE,
+        task_id TEXT NOT NULL,
+        from_worker_id TEXT NOT NULL,
+        target_worker_id TEXT,
+        accepted_by TEXT,
+        claim_nonce TEXT,
+        status TEXT NOT NULL CHECK (status IN (${HANDOFF_STATUSES.map((s) => `'${s}'`).join(",")})),
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        accepted_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_handoffs_status ON handoffs(status, created_at);
+
+      CREATE TABLE IF NOT EXISTS workers (
+        worker_id TEXT PRIMARY KEY,
+        capacity INTEGER NOT NULL,
+        in_flight INTEGER NOT NULL,
+        draining INTEGER NOT NULL,
+        last_seen_at INTEGER NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         at INTEGER NOT NULL,
@@ -309,6 +393,49 @@ export class Store {
       PRAGMA user_version = ${SCHEMA_VERSION};
     `);
     this.db.exec("SELECT 1");
+  }
+
+  /** v3 adds a stable guard credential plus handoff/worker-presence tables. */
+  private migrateV2ToV3(): void {
+    const attemptCols = (this.db.prepare("PRAGMA table_info(attempts)").all() as unknown as {
+      name: string;
+    }[]).map((c) => c.name);
+    this.tx(() => {
+      if (!attemptCols.includes("guard_token_hash")) {
+        // Adopt the existing lease hash as the guard credential so guards that
+        // survived the upgrade keep working until their attempt ends.
+        this.db.exec("ALTER TABLE attempts ADD COLUMN guard_token_hash TEXT");
+        this.db.exec("UPDATE attempts SET guard_token_hash = lease_token_hash");
+      }
+      if (!attemptCols.includes("lease_owner")) {
+        this.db.exec("ALTER TABLE attempts ADD COLUMN lease_owner TEXT");
+        this.db.exec("UPDATE attempts SET lease_owner = worker_id");
+      }
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS handoffs (
+          attempt_id TEXT PRIMARY KEY REFERENCES attempts(id) ON DELETE CASCADE,
+          task_id TEXT NOT NULL,
+          from_worker_id TEXT NOT NULL,
+          target_worker_id TEXT,
+          accepted_by TEXT,
+          claim_nonce TEXT,
+          status TEXT NOT NULL CHECK (status IN (${HANDOFF_STATUSES.map((s) => `'${s}'`).join(",")})),
+          created_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL,
+          accepted_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_handoffs_status ON handoffs(status, created_at);
+
+        CREATE TABLE IF NOT EXISTS workers (
+          worker_id TEXT PRIMARY KEY,
+          capacity INTEGER NOT NULL,
+          in_flight INTEGER NOT NULL,
+          draining INTEGER NOT NULL,
+          last_seen_at INTEGER NOT NULL
+        );
+      `);
+      this.db.exec("PRAGMA user_version = 3");
+    });
   }
 
   private tx<T>(fn: () => T): T {
@@ -459,14 +586,31 @@ export class Store {
       const attemptNo = row.attemptSeq + 1;
       const attemptId = newId("att");
       const leaseToken = randomBytes(32).toString("hex");
+      // The guard credential is minted once and never rotates: a lease handoff
+      // changes who may renew/report, but the process already holding the channel
+      // keeps its seat and needs a credential that survives the transfer.
+      const guardToken = randomBytes(32).toString("hex");
       const leaseExpiresAt = now + this.options.taskLeaseTtlMs;
       this.db
         .prepare(
           `INSERT INTO attempts (id, task_id, attempt_no, worker_id, lease_token_hash,
-             lease_expires_at, status, started_at, heartbeat_at, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?)`,
+             guard_token_hash, lease_owner, lease_expires_at, status,
+             started_at, heartbeat_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?, ?)`,
         )
-        .run(attemptId, row.id, attemptNo, workerId, hashToken(leaseToken), leaseExpiresAt, now, now, now);
+        .run(
+          attemptId,
+          row.id,
+          attemptNo,
+          workerId,
+          hashToken(leaseToken),
+          hashToken(guardToken),
+          workerId,
+          leaseExpiresAt,
+          now,
+          now,
+          now,
+        );
       this.db
         .prepare(
           `UPDATE tasks SET state = 'running', attempts = attempts + 1, attempt_seq = ?,
@@ -477,10 +621,15 @@ export class Store {
       this.event("attempt_claimed", row.id, attemptId, workerId, { attemptNo }, now);
       const task = this.getTask(row.id)!;
       const attempt = this.getAttempt(attemptId)!;
-      return { task, attempt, leaseToken };
+      return { task, attempt, leaseToken, guardToken };
     });
   }
 
+  /**
+   * Validate a worker lease credential. A guard credential is deliberately NOT
+   * accepted here: after a handoff the old worker's lease stops working, and
+   * only the successor (holding the current lease token) may renew or report.
+   */
   private validateLease(attemptId: string, leaseToken: string, now: number): AttemptRow {
     const row = this.db
       .prepare(`SELECT ${ATTEMPT_COLUMNS} FROM attempts WHERE id = ?`)
@@ -501,11 +650,40 @@ export class Store {
     return row;
   }
 
+  /**
+   * Validate the guard credential. The guard keeps renewing its seat registration
+   * through a handoff, so this only checks identity + attempt liveness, never
+   * which worker holds the lease. A service restart that preserved the row keeps
+   * the same credential.
+   */
+  private validateGuard(attemptId: string, guardToken: string, now: number): AttemptRow {
+    const row = this.db
+      .prepare(`SELECT ${ATTEMPT_COLUMNS} FROM attempts WHERE id = ?`)
+      .get(attemptId) as unknown as AttemptRow | undefined;
+    if (!row) throw new StoreError("not_found", `attempt ${attemptId} not found`, 404);
+    const tokenRow = this.db
+      .prepare(`SELECT guard_token_hash AS h FROM attempts WHERE id = ?`)
+      .get(attemptId) as unknown as { h: string | null };
+    if (tokenRow.h === null || tokenRow.h !== hashToken(guardToken)) {
+      throw new StoreError("lease_invalid", "guard token does not match this attempt", 409);
+    }
+    if (row.status !== "running") {
+      throw new StoreError("lease_invalid", `attempt is ${row.status}, guard is no longer active`, 409);
+    }
+    // The guard does not own the lease, so lease freshness is not its concern:
+    // during a handoff the source worker keeps renewing until the successor
+    // takes over. As long as the attempt is still `running`, the guard may keep
+    // its seat registration current. If the lease genuinely lapses, the reaper
+    // marks the attempt abandoned and this check starts rejecting.
+    return row;
+  }
+
   leaseStatus(attemptId: string, leaseToken: string, now = Date.now()): {
     valid: boolean;
     status: AttemptStatus | null;
     leaseExpiresAt: number | null;
     taskState: TaskState | null;
+    handoff: HandoffRecord | null;
   } {
     const row = this.db
       .prepare(`SELECT lease_token_hash AS h, status, lease_expires_at AS exp, task_id AS tid
@@ -513,7 +691,9 @@ export class Store {
       .get(attemptId) as unknown as
       | { h: string; status: AttemptStatus; exp: number; tid: string }
       | undefined;
-    if (!row) return { valid: false, status: null, leaseExpiresAt: null, taskState: null };
+    if (!row) {
+      return { valid: false, status: null, leaseExpiresAt: null, taskState: null, handoff: null };
+    }
     const task = this.db
       .prepare(`SELECT state FROM tasks WHERE id = ?`)
       .get(row.tid) as unknown as { state: TaskState } | undefined;
@@ -524,6 +704,7 @@ export class Store {
       status: row.status,
       leaseExpiresAt: row.exp,
       taskState: task?.state ?? null,
+      handoff: this.getHandoff(attemptId),
     };
   }
 
@@ -538,15 +719,18 @@ export class Store {
     });
   }
 
-  /** Register the supervising process group before it can hold a channel. */
+  /**
+   * Register the supervising process group before it can hold a channel.
+   * Guard calls use the guard credential, which survives a lease handoff.
+   */
   registerProc(
     attemptId: string,
-    leaseToken: string,
+    guardToken: string,
     info: { pid: number; pgid: number; pidStart: string },
     now = Date.now(),
   ): void {
     this.tx(() => {
-      this.validateLease(attemptId, leaseToken, now);
+      this.validateGuard(attemptId, guardToken, now);
       this.db
         .prepare(`UPDATE attempts SET pid = ?, pgid = ?, pid_start = ? WHERE id = ?`)
         .run(info.pid, info.pgid, info.pidStart, attemptId);
@@ -557,12 +741,12 @@ export class Store {
   /** Record the actual channel seat held by the transcode process. */
   registerSeat(
     attemptId: string,
-    leaseToken: string,
+    guardToken: string,
     info: { seat: number; scope: string; pid: number; pidStart: string },
     now = Date.now(),
   ): void {
     this.tx(() => {
-      const row = this.validateLease(attemptId, leaseToken, now);
+      const row = this.validateGuard(attemptId, guardToken, now);
       this.db
         .prepare(
           `UPDATE attempts SET seat = ?, seat_scope = ?, seat_pid = ?, seat_pid_start = ?,
@@ -574,6 +758,338 @@ export class Store {
         pid: info.pid,
       }, now);
     });
+  }
+
+  /**
+   * Mark an attempt as handing off to a successor. The attempt stays `running`
+   * (still current, still consuming its one attempt slot, still holding its seat
+   * and guard); only a pending handoff row is recorded. If a handoff already
+   * exists for this attempt we keep it (idempotent request), refreshing nothing
+   * the successor depends on.
+   */
+  beginHandoff(
+    attemptId: string,
+    leaseToken: string,
+    fromWorkerId: string,
+    now = Date.now(),
+  ): HandoffRecord {
+    return this.tx(() => {
+      const row = this.validateLease(attemptId, leaseToken, now);
+      if (row.leaseOwner && row.leaseOwner !== fromWorkerId) {
+        throw new StoreError(
+          "lease_invalid",
+          `attempt lease is held by ${row.leaseOwner}, not ${fromWorkerId}`,
+          409,
+        );
+      }
+      const existing = this.db
+        .prepare(`SELECT ${HANDOFF_COLUMNS} FROM handoffs WHERE attempt_id = ?`)
+        .get(attemptId) as unknown as HandoffRow | undefined;
+      if (existing && existing.status === "pending") {
+        return toHandoffRecord(existing);
+      }
+      if (existing && existing.status === "accepted") {
+        // Already transferred; the old worker must stop reporting.
+        return toHandoffRecord(existing);
+      }
+      const expiresAt = now + Math.max(this.options.taskLeaseTtlMs * 4, 5_000);
+      const claimNonce = randomBytes(24).toString("hex");
+      this.db
+        .prepare(
+          `INSERT INTO handoffs (attempt_id, task_id, from_worker_id, target_worker_id,
+             accepted_by, claim_nonce, status, created_at, expires_at, accepted_at)
+           VALUES (?, ?, ?, NULL, NULL, ?, 'pending', ?, ?, NULL)
+           ON CONFLICT(attempt_id) DO UPDATE SET
+             task_id = excluded.task_id,
+             from_worker_id = excluded.from_worker_id,
+             target_worker_id = NULL,
+             accepted_by = NULL,
+             claim_nonce = excluded.claim_nonce,
+             status = 'pending',
+             created_at = excluded.created_at,
+             expires_at = excluded.expires_at,
+             accepted_at = NULL`,
+        )
+        .run(attemptId, row.taskId, fromWorkerId, claimNonce, now, expiresAt);
+      this.event("handoff_pending", row.taskId, attemptId, fromWorkerId, { expiresAt }, now);
+      const fresh = this.db
+        .prepare(`SELECT ${HANDOFF_COLUMNS} FROM handoffs WHERE attempt_id = ?`)
+        .get(attemptId) as unknown as HandoffRow;
+      return toHandoffRecord(fresh);
+    });
+  }
+
+  /** A draining worker may withdraw a handoff it started before it was accepted. */
+  cancelHandoff(
+    attemptId: string,
+    leaseToken: string,
+    fromWorkerId: string,
+    now = Date.now(),
+  ): HandoffRecord {
+    return this.tx(() => {
+      this.validateLease(attemptId, leaseToken, now);
+      const existing = this.db
+        .prepare(`SELECT ${HANDOFF_COLUMNS} FROM handoffs WHERE attempt_id = ?`)
+        .get(attemptId) as unknown as HandoffRow | undefined;
+      if (!existing) throw new StoreError("not_found", `no handoff for attempt ${attemptId}`, 404);
+      if (existing.status !== "pending") {
+        return toHandoffRecord(existing);
+      }
+      if (existing.from_worker_id !== fromWorkerId) {
+        throw new StoreError("conflict", "handoff belongs to another worker", 409);
+      }
+      this.db
+        .prepare(`UPDATE handoffs SET status = 'cancelled' WHERE attempt_id = ? AND status = 'pending'`)
+        .run(attemptId);
+      this.event("handoff_cancelled", existing.task_id, attemptId, fromWorkerId, undefined, now);
+      return { ...toHandoffRecord(existing), status: "cancelled" };
+    });
+  }
+
+  /**
+   * List pending handoffs a successor may adopt. Expired rows are filtered out;
+   * the reaper closes them separately so the source worker learns it must stop.
+   */
+  listPendingHandoffs(now = Date.now()): (HandoffRecord & { task: TaskRecord; attempt: AttemptRecord })[] {
+    const rows = this.db
+      .prepare(
+        `SELECT ${HANDOFF_COLUMNS} FROM handoffs
+         WHERE status = 'pending' AND expires_at > ?
+         ORDER BY created_at ASC, rowid ASC`,
+      )
+      .all(now) as unknown as HandoffRow[];
+    const out: (HandoffRecord & { task: TaskRecord; attempt: AttemptRecord })[] = [];
+    for (const row of rows) {
+      const task = this.getTask(row.task_id);
+      const attempt = this.getAttempt(row.attempt_id);
+      if (!task || !attempt || attempt.status !== "running") continue;
+      out.push({ ...toHandoffRecord(row), task, attempt });
+    }
+    return out;
+  }
+
+  /**
+   * Atomic acceptance of a pending handoff by a successor. On success the
+   * attempt keeps its identity, seat, guard process and attempt number/budget;
+   * only `lease_owner` and the lease token change. The previous owner's token
+   * stops working immediately, so it can neither renew nor report. Accepting is
+   * idempotent for the same successor (a retried request returns the same token
+   * because it is derived from the nonce), which is what makes "continue the
+   * handoff after a service restart" safe.
+   */
+  acceptHandoff(
+    attemptId: string,
+    workerId: string,
+    now = Date.now(),
+  ): {
+    handoff: HandoffRecord;
+    task: TaskRecord;
+    attempt: AttemptRecord;
+    leaseToken: string;
+  } {
+    return this.tx(() => {
+      const row = this.db
+        .prepare(`SELECT ${ATTEMPT_COLUMNS} FROM attempts WHERE id = ?`)
+        .get(attemptId) as unknown as AttemptRow | undefined;
+      if (!row) throw new StoreError("not_found", `attempt ${attemptId} not found`, 404);
+      const h = this.db
+        .prepare(`SELECT ${HANDOFF_COLUMNS} FROM handoffs WHERE attempt_id = ?`)
+        .get(attemptId) as unknown as HandoffRow | undefined;
+      if (!h) throw new StoreError("not_found", `no handoff for attempt ${attemptId}`, 404);
+      if (h.status === "accepted") {
+        if (h.accepted_by !== workerId) {
+          throw new StoreError("conflict", "handoff was accepted by another worker", 409);
+        }
+        // Idempotent replay: re-mint the same deterministic token.
+        const token = this.handoffLeaseToken(h.claim_nonce ?? "");
+        const task = this.getTask(row.taskId)!;
+        const attempt = this.getAttempt(attemptId)!;
+        return { handoff: toHandoffRecord(h), task, attempt, leaseToken: token };
+      }
+      if (h.status !== "pending") {
+        throw new StoreError("invalid_state", `handoff is ${h.status}`, 409);
+      }
+      if (h.expires_at <= now) {
+        throw new StoreError("lease_invalid", "handoff has expired", 409);
+      }
+      if (row.status !== "running") {
+        throw new StoreError("lease_invalid", `attempt is ${row.status}`, 409);
+      }
+      if (row.leaseExpiresAt <= now) {
+        throw new StoreError("lease_invalid", "lease has expired", 409);
+      }
+      const nonce = h.claim_nonce ?? randomBytes(24).toString("hex");
+      const leaseToken = this.handoffLeaseToken(nonce);
+      // The guard credential is minted at claim time and never changes: the guard
+      // process already owns the seat and must keep renewing its registration
+      // across the transfer. Only the lease token / owner move to the successor.
+      const expires = now + this.options.taskLeaseTtlMs;
+      this.db
+        .prepare(
+          `UPDATE attempts SET lease_token_hash = ?, lease_owner = ?,
+             lease_expires_at = ?, heartbeat_at = ? WHERE id = ?`,
+        )
+        .run(hashToken(leaseToken), workerId, expires, now, attemptId);
+      this.db
+        .prepare(
+          `UPDATE handoffs SET status = 'accepted', accepted_by = ?, accepted_at = ?,
+             target_worker_id = ?, claim_nonce = ? WHERE attempt_id = ? AND status = 'pending'`,
+        )
+        .run(workerId, now, workerId, nonce, attemptId);
+      this.event("handoff_accepted", row.taskId, attemptId, workerId, {
+        fromWorkerId: h.from_worker_id,
+        attemptNo: row.attemptNo,
+      }, now);
+      const accepted = this.db
+        .prepare(`SELECT ${HANDOFF_COLUMNS} FROM handoffs WHERE attempt_id = ?`)
+        .get(attemptId) as unknown as HandoffRow;
+      return {
+        handoff: toHandoffRecord(accepted),
+        task: this.getTask(row.taskId)!,
+        attempt: this.getAttempt(attemptId)!,
+        leaseToken,
+      };
+    });
+  }
+
+  /** Deterministic lease token for a successfully accepted handoff. */
+  private handoffLeaseToken(nonce: string): string {
+    if (!nonce) throw new StoreError("invalid_state", "handoff has no nonce", 409);
+    return createHmac("sha256", this.secret).update(`lease:${nonce}`).digest("hex");
+  }
+
+  /**
+   * Close handoffs whose window lapsed without acceptance. The source worker is
+   * expected to notice (its next poll reports a non-pending status) and either
+   * keep running or release normally; nothing about the attempt is changed here,
+   * so a still-live original lease keeps working exactly as before.
+   */
+  expireHandoffs(now = Date.now()): HandoffRecord[] {
+    return this.tx(() => {
+      const rows = this.db
+        .prepare(
+          `SELECT ${HANDOFF_COLUMNS} FROM handoffs WHERE status = 'pending' AND expires_at <= ?`,
+        )
+        .all(now) as unknown as HandoffRow[];
+      for (const row of rows) {
+        this.db
+          .prepare(`UPDATE handoffs SET status = 'expired' WHERE attempt_id = ? AND status = 'pending'`)
+          .run(row.attempt_id);
+        this.event("handoff_expired", row.task_id, row.attempt_id, row.from_worker_id, undefined, now);
+      }
+      return rows.map((r) => ({ ...toHandoffRecord(r), status: "expired" as const }));
+    });
+  }
+
+  getHandoff(attemptId: string): HandoffRecord | null {
+    const row = this.db
+      .prepare(`SELECT ${HANDOFF_COLUMNS} FROM handoffs WHERE attempt_id = ?`)
+      .get(attemptId) as unknown as HandoffRow | undefined;
+    return row ? toHandoffRecord(row) : null;
+  }
+
+  /**
+   * Liveness probe for the channel guard. Unlike the worker lease, the guard's
+   * credential is unchanged by a handoff, so it must not be treated as revoked
+   * while the attempt is still running. `active` is false only once the attempt
+   * is no longer running (reclaimed, completed, failed or released).
+   */
+  guardStatus(attemptId: string, guardToken: string): {
+    active: boolean;
+    status: AttemptStatus | null;
+    seat: number | null;
+    leaseExpiresAt: number | null;
+    handoff: HandoffRecord | null;
+  } {
+    const row = this.db
+      .prepare(`SELECT ${ATTEMPT_COLUMNS} FROM attempts WHERE id = ?`)
+      .get(attemptId) as unknown as AttemptRow | undefined;
+    if (!row) return { active: false, status: null, seat: null, leaseExpiresAt: null, handoff: null };
+    const tokenRow = this.db
+      .prepare(`SELECT guard_token_hash AS h FROM attempts WHERE id = ?`)
+      .get(attemptId) as unknown as { h: string | null };
+    if (tokenRow.h === null || tokenRow.h !== hashToken(guardToken)) {
+      throw new StoreError("lease_invalid", "guard token does not match this attempt", 409);
+    }
+    return {
+      active: row.status === "running",
+      status: row.status,
+      seat: row.seat,
+      leaseExpiresAt: row.leaseExpiresAt,
+      handoff: this.getHandoff(attemptId),
+    };
+  }
+
+  /** Close a pending handoff once the attempt reaches a terminal state. */
+  private closeHandoff(attemptId: string, status: "cancelled" | "expired", now: number): void {
+    const row = this.db
+      .prepare(`SELECT ${HANDOFF_COLUMNS} FROM handoffs WHERE attempt_id = ? AND status = 'pending'`)
+      .get(attemptId) as unknown as HandoffRow | undefined;
+    if (!row) return;
+    this.db
+      .prepare(`UPDATE handoffs SET status = ? WHERE attempt_id = ? AND status = 'pending'`)
+      .run(status, attemptId);
+    this.event(`handoff_${status}`, row.task_id, attemptId, row.from_worker_id, undefined, now);
+  }
+
+  handoffStats(): HandoffStats {
+    const rows = this.db
+      .prepare(`SELECT status, COUNT(*) AS n FROM handoffs GROUP BY status`)
+      .all() as unknown as { status: HandoffStatus; n: number }[];
+    const stats: HandoffStats = { pending: 0, accepted: 0, cancelled: 0, expired: 0 };
+    for (const row of rows) stats[row.status] = Number(row.n);
+    return stats;
+  }
+
+  // ---- Worker presence: lets the service pick a successor that has capacity. ----
+
+  workerHeartbeat(
+    workerId: string,
+    info: { capacity: number; inFlight: number; draining: boolean },
+    now = Date.now(),
+  ): void {
+    this.db
+      .prepare(
+        `INSERT INTO workers (worker_id, capacity, in_flight, draining, last_seen_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(worker_id) DO UPDATE SET
+           capacity = excluded.capacity,
+           in_flight = excluded.in_flight,
+           draining = excluded.draining,
+           last_seen_at = excluded.last_seen_at`,
+      )
+      .run(workerId, info.capacity, info.inFlight, info.draining ? 1 : 0, now);
+  }
+
+  workerLeave(workerId: string, now = Date.now()): void {
+    this.db
+      .prepare(`UPDATE workers SET draining = 1, in_flight = 0, last_seen_at = ? WHERE worker_id = ?`)
+      .run(now, workerId);
+  }
+
+  /** Workers seen recently and still accepting work, most recently seen first. */
+  liveWorkers(withinMs: number, now = Date.now()): WorkerPresenceRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT worker_id AS workerId, capacity, in_flight AS inFlight,
+                draining, last_seen_at AS lastSeenAt
+         FROM workers WHERE last_seen_at > ? AND draining = 0
+         ORDER BY last_seen_at DESC`,
+      )
+      .all(now - withinMs) as unknown as {
+      workerId: string;
+      capacity: number;
+      inFlight: number;
+      draining: number;
+      lastSeenAt: number;
+    }[];
+    return rows.map((r) => ({
+      workerId: r.workerId,
+      capacity: r.capacity,
+      inFlight: r.inFlight,
+      draining: r.draining === 1,
+      lastSeenAt: r.lastSeenAt,
+    }));
   }
 
   /** Finalize an attempt: only a live lease on the current attempt of a running task may win. */
@@ -627,6 +1143,7 @@ export class Store {
       this.event("task_succeeded", row.taskId, attemptId, row.workerId, {
         attemptNo: row.attemptNo,
       }, now);
+      this.closeHandoff(attemptId, "cancelled", now);
       return this.getTask(row.taskId)!;
     });
   }
@@ -658,6 +1175,7 @@ export class Store {
         )
         .run(error, now, now, row.taskId);
       this.event("task_failed", row.taskId, attemptId, row.workerId, { error }, now);
+      this.closeHandoff(attemptId, "cancelled", now);
       return this.getTask(row.taskId)!;
     });
   }
@@ -691,6 +1209,7 @@ export class Store {
         )
         .run(now, row.taskId);
       this.event("attempt_released", row.taskId, attemptId, row.workerId, { reason }, now);
+      this.closeHandoff(attemptId, "cancelled", now);
       return this.getTask(row.taskId)!;
     });
   }
@@ -787,6 +1306,11 @@ export class Store {
           taskRequeued,
           taskFailed,
         }, now);
+        // A handoff that was mid-flight when the lease lapsed cannot be adopted:
+        // the old rules apply and the attempt is reclaimed. Any successor holding
+        // a pending nonce will find the handoff closed and fall back to a fresh
+        // claim once the task is requeued.
+        this.closeHandoff(row.id, "expired", now);
         return { taskRequeued, taskFailed };
       });
       if (!outcome) continue;
